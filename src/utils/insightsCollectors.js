@@ -12,6 +12,9 @@
  *   2. else the HR-code stored on the run's detail rows, matched with the same tolerant matcher as everywhere else (case, spaces,
  *      dash variants), and ONLY when the email did not lead to anyone (no email on the session, or an email the roster does not have)
  *   3. else the run id itself (a run we know nothing about is its own "collector")
+ * The HR-CODE SHOWN is the one stored on the run's own detail rows. When the run's own code is BLANK, the code stored on the collector's
+ * SESSION (field_sessions.collector_hr_code) is used instead, and the tooltip says it came from the session record. Only when both are
+ * blank is the run id shown.
  * The NAME comes from the People roster (columns A to D: code, name, role, mail; the password column is never requested): by the
  * mail column first, then by code. The CODE shown is the one STORED on the run, exactly as typed ("a-1275", "2229"); when the
  * roster holds a different code for that person (another code, or the same one in another FORMAT: digits only, no dash, a space), a
@@ -50,28 +53,29 @@ async function readRoster(getJson) {
   throw last || new Error('roster tab not found')
 }
 
-/** session_id -> collector email, by HEADER NAME (never by position). */
+/** session_id -> { email, code }, by HEADER NAME (never by position). The code is the one stored on the session itself (optional column). */
 async function readSessionEmails(getJson) {
   const rows = (await getJson(`${BASE}/${FIELD_SHEET_ID}/values/${enc('field_sessions!A1:ZZ')}`)).values || []
   const head = (rows[0] || []).map(norm)
   const iId = head.indexOf('session_id'), iMail = head.indexOf('collector_email')
   if (iId < 0 || iMail < 0) throw new Error(`field_sessions has no ${iId < 0 ? 'session_id' : 'collector_email'} column`)
-  const byId = new Map()
-  rows.slice(1).forEach(r => { const id = norm(r?.[iId]), m = normEmail(r?.[iMail]); if (id && m) byId.set(id, m) })
-  return byId
+  const iCode = head.indexOf('collector_hr_code')                 // missing column: no session codes, the emails still work
+  const byId = new Map(), codeById = new Map()
+  rows.slice(1).forEach(r => { const id = norm(r?.[iId]), m = normEmail(r?.[iMail]), c = iCode >= 0 ? norm(r?.[iCode]) : ''; if (id && m) byId.set(id, m); if (id && c) codeById.set(id, c) })
+  return { byId, codeById }
 }
 
 /**
  * Everything the panel needs, read once. Each half can fail on its own and the panel degrades to what it has:
  *   roster fails   -> HR-codes without names
  *   sessions fail  -> identity by the stored HR-code only
- * Returns { roster:{ok,list|error}, sessions:{ok,byId|error} }.
+ * Returns { roster:{ok,list|error}, sessions:{ok,byId,codeById|error} }.
  */
 export async function loadCollectorDirectory({ getJson = defaultGetJson } = {}) {
   const [ro, se] = await Promise.all([settle(readRoster(getJson)), settle(readSessionEmails(getJson))])
   return {
     roster: ro.ok ? { ok: true, list: ro.v } : { ok: false, error: ro.error },
-    sessions: se.ok ? { ok: true, byId: se.v } : { ok: false, error: se.error },
+    sessions: se.ok ? { ok: true, byId: se.v.byId, codeById: se.v.codeById } : { ok: false, error: se.error },
   }
 }
 
@@ -105,20 +109,25 @@ export function collectorEntries(group, dir) {
     if (id && !info.has(id)) info.set(id, { code: norm(r?.collector_hr_code), sessionId: norm(r?.collector_session_id) })
   })
   const emails = dir?.sessions?.ok && dir.sessions.byId instanceof Map ? dir.sessions.byId : null
+  const sessionCodes = dir?.sessions?.ok && dir.sessions.codeById instanceof Map ? dir.sessions.codeById : null
   const idx = dir?.roster?.ok ? buildRosterIndex(dir.roster.list) : null
 
   const groups = new Map()                                      // identity key -> { runs, codes[], person, via }
   runs.forEach(runId => {
-    const i = info.get(runId) || { code: '', sessionId: '' }
+    const own = info.get(runId) || { code: '', sessionId: '' }
+    // the run's own stored code first; when it is blank, the code on the collector's session record; the run id only if both are blank
+    const sessCode = !own.code && sessionCodes ? norm(sessionCodes.get(own.sessionId)) : ''
+    const i = { code: own.code || sessCode, sessionId: own.sessionId }
     const email = emails ? normEmail(emails.get(i.sessionId)) : ''
     let person = null, via = 'none'
     if (idx && email && idx.byEmail.has(email)) { person = idx.byEmail.get(email); via = 'email' }
     else if (idx && canonHr(i.code) && idx.byCode.has(canonHr(i.code))) { person = idx.byCode.get(canonHr(i.code)); via = email ? 'code-after-email' : 'code' }
     const key = email ? `e:${email}` : canonHr(i.code) ? `c:${canonHr(i.code)}` : `r:${runId}`
-    if (!groups.has(key)) groups.set(key, { runs: [], codes: [], person: null, via: 'none' })
+    if (!groups.has(key)) groups.set(key, { runs: [], codes: [], person: null, via: 'none', fromSession: [] })
     const g = groups.get(key)
     g.runs.push(runId)
     if (i.code) g.codes.push(i.code)
+    if (sessCode) g.fromSession.push(runId)
     if (person && !g.person) { g.person = person; g.via = via }
   })
 
@@ -141,6 +150,7 @@ export function collectorEntries(group, dir) {
       lines.push(!dir.roster?.ok ? 'Names could not be loaded.' : 'Not found in the roster.')
     }
     if (g.via === 'code-after-email') lines.push('Name matched by HR-code: the session\'s email is not in the roster.')
+    if (g.fromSession.length) lines.push(`HR-code taken from the session record (the run's own code is blank${g.fromSession.length < g.runs.length ? ` in ${g.fromSession.length} of ${g.runs.length} runs` : ''}).`)
     if (!stored) lines.push('No HR-code stored: showing the run id.')
     lines.push(`Run${g.runs.length > 1 ? 's' : ''}: ${g.runs.join(', ')}`)
     return { key, label, code: stored, name, count: g.runs.length, runIds: g.runs.slice(), mismatch, title: lines.join('\n') }

@@ -9,7 +9,7 @@ const P = (code, name, email, role = 'Offline Data Collector') => ({ code, name,
 // a pattern group as viewRows() returns it: the runs, and the rows of those runs (one is enough per run)
 const run = (id, code, session) => ({ run_id: id, collector_hr_code: code, collector_session_id: session })
 const grp = (rows, runs) => ({ contributingRuns: runs || [...new Set(rows.map(r => r.run_id))], rows })
-const dirOf = (people, emailBySession, o = {}) => ({ roster: o.rosterFail ? { ok: false, error: 'HTTP 403' } : { ok: true, list: people }, sessions: o.sessionsFail ? { ok: false, error: 'x' } : { ok: true, byId: new Map(Object.entries(emailBySession)) } })
+const dirOf = (people, emailBySession, o = {}) => ({ roster: o.rosterFail ? { ok: false, error: 'HTTP 403' } : { ok: true, list: people }, sessions: o.sessionsFail ? { ok: false, error: 'x' } : { ok: true, byId: new Map(Object.entries(emailBySession)), codeById: new Map(Object.entries(o.codes || {})) } })
 const labels = es => es.map(e => e.label)
 const bad = es => es.some(e => /undefined|null|NaN|\[object/.test(e.label + e.title))
 
@@ -70,6 +70,34 @@ console.log('\nthe warning rule: a different code or a different FORMAT warns; l
   ok('found by CODE (no email), a case difference still does not warn, and nobody is matched across a format difference', (() => { const d = dirOf([P('A-1275', 'Hala', 'h@x.com')], {}); const a = collectorEntries(grp([run('r1', 'a-1275', 's9')]), d)[0], b = collectorEntries(grp([run('r2', '1275', 's9')]), d)[0]; return a.name === 'Hala' && a.mismatch === false && b.name === '' && b.mismatch === false })())
 }
 
+console.log('\nthe run\'s OWN code is blank: the code on the session record is used (then the run id, only if both are blank)')
+{
+  const one = (ownCode, sessCode, email = 'amira@hudl.com', roster = ROSTER) => collectorEntries(grp([run('run_77_x', ownCode, 's1')]), dirOf(roster, email ? { s1: email } : {}, { codes: sessCode ? { s1: sessCode } : {} }))[0]
+  const a = one('', 'A-100')
+  ok('blank run code, session code A-100 (= the roster\'s): shown as "A-100 · Amira Hassan", NOT as the run id, and NO warning', a.label === 'A-100 · Amira Hassan' && a.code === 'A-100' && !a.mismatch && !/^run_/.test(a.label), a.label)
+  ok('the tooltip says the code came from the session record, and still lists the run', /HR-code taken from the session record \(the run's own code is blank\)/.test(a.title) && /Run: run_77_x/.test(a.title) && !/No HR-code stored/.test(a.title), a.title)
+  const b = one('', 'A-999')
+  ok('blank run code, session code A-999 (a DIFFERENT code from the roster\'s A-100): shown as stored, with the warning, and the tooltip gives both', b.label === 'A-999 · Amira Hassan' && b.mismatch && /Stored in the session: A-999/.test(b.title) && /Roster has: A-100 · Amira Hassan/.test(b.title) && /session record/.test(b.title), b.title)
+  const c = one('', '2229', 'nour@gmail.com')
+  ok('blank run code, session code 2229 (digits only) for a roster person A-2229: warns, as for any stored code', c.label === '2229 · Nour Salem' && c.mismatch, c.label)
+  const d = one('', '')
+  ok('BOTH blank, the person known by email: the run id plus the name (and "No HR-code stored")', d.label === 'run_77_x · Amira Hassan' && /No HR-code stored/.test(d.title) && !/session record/.test(d.title), d.label)
+  const e = one('', '', '')
+  ok('BOTH blank and nobody known: the run id alone', e.label === 'run_77_x' && !e.mismatch)
+  const f = one('A-100', 'A-200')
+  ok('the run\'s OWN code wins over the session\'s: A-100, and no "session record" line', f.code === 'A-100' && !/session record/.test(f.title) && !f.mismatch, f.title)
+  const g = collectorEntries(grp([run('r1', 'A-100', 's1'), run('r2', '', 's1b')]), dirOf(ROSTER, { s1: 'amira@hudl.com', s1b: 'amira@hudl.com' }, { codes: { s1b: 'A-100' } }))
+  ok('one person, one run with its own code and one blank (session code A-100): ONE entry x2, code A-100, and the tooltip says it applies to 1 of 2 runs', g.length === 1 && g[0].count === 2 && g[0].code === 'A-100' && /in 1 of 2 runs/.test(g[0].title), g[0]?.title)
+  const h = collectorEntries(grp([run('r1', '', 's9')]), dirOf(ROSTER, {}, { codes: { s9: 'a-1275' } }))
+  ok('blank run code, the session has a-1275 but NO email: the name is found by that code (tolerant), shown as stored, no warning', h[0].label === 'a-1275 · Hala Youssef' && !h[0].mismatch, h[0].label)
+  const i = collectorEntries(grp([run('r1', '', 'unknown_session')]), dirOf(ROSTER, { s1: 'amira@hudl.com' }, { codes: { s1: 'A-100' } }))
+  ok('a session id the sheet does not have: the run id (nothing to fall back to)', i[0].label === 'r1', i[0].label)
+  const j = collectorEntries(grp([run('r1', '', 's1')]), { roster: { ok: true, list: ROSTER }, sessions: { ok: true, byId: new Map([['s1', 'amira@hudl.com']]) } })
+  ok('a directory built without session codes (older shape, or the column is missing): no exception, the run id plus the name', j[0].label === 'r1 · Amira Hassan', j[0].label)
+  const k = collectorEntries(grp([run('r1', '', 's1')]), dirOf(ROSTER, { s1: 'amira@hudl.com' }, { codes: { s1: 'A-100' }, sessionsFail: true }))
+  ok('the sessions could not be read at all: the run id (the session code is unreachable too)', k[0].label === 'r1')
+}
+
 console.log('\nthe email is not in the roster: the code is tried next')
 {
   const g = grp([run('r1', 'A-100', 's1')]), es = collectorEntries(g, dirOf(ROSTER, { s1: 'new.address@hudl.com' }))
@@ -125,11 +153,14 @@ console.log('\nthe two reads')
   const d = await loadCollectorDirectory({ getJson })
   ok('the roster is requested as A1:D2000 ONLY (the password column, E, is never asked for)', calls.some(c => /Supervisor!A1:D2000$/.test(c)) && !calls.some(c => /:E|:F|:Z|A:ZZ.*Supervisor|Supervisor!A:/.test(c) && /Supervisor/.test(c)), calls.join(' | '))
   ok('the sessions tab is read by HEADER NAME: shuffled columns still give session -> lowercase email (blank emails left out)', d.sessions.ok && d.sessions.byId.get('s1') === 'amira@hudl.com' && d.sessions.byId.get('s3') === 'omar@gmail.com' && !d.sessions.byId.has('s2'))
+  ok('the sessions read also keeps each session\'s OWN stored code, by header name: s1 A-100, s2 A-200 (it has no email), s3 A-200', d.sessions.codeById instanceof Map && d.sessions.codeById.get('s1') === 'A-100' && d.sessions.codeById.get('s2') === 'A-200' && d.sessions.codeById.get('s3') === 'A-200' && d.sessions.codeById.size === 3, J([...d.sessions.codeById]))
   ok('the roster comes back as { code, name, role, email } only', d.roster.ok && d.roster.list.length === 2 && J(Object.keys(d.roster.list[0])) === J(['code', 'name', 'role', 'email']))
   const withPass = await loadCollectorDirectory({ getJson: async url => (/Supervisor/.test(decodeURIComponent(url)) ? { values: [['Code', 'Name', 'Role', 'Mail', 'Password'], ['A-1', 'N', 'R', 'm@x.com', 'SECRET-PW', 'Active']] } : { values: fieldRows }) })
   ok('even if the sheet sent a fifth column, the password never reaches the result', withPass.roster.ok && !/SECRET-PW/.test(J(withPass)) && J(Object.keys(withPass.roster.list[0])) === J(['code', 'name', 'role', 'email']))
   const noCol = await loadCollectorDirectory({ getJson: async url => (/Supervisor/.test(decodeURIComponent(url)) ? { values: sheetRows.roster } : { values: [['session_id', 'collector_hr_code'], ['s1', 'A-1']] }) })
   ok('field_sessions without a collector_email column: sessions fail LOUDLY (named column), the roster is still fine', !noCol.sessions.ok && /no collector_email column/.test(noCol.sessions.error) && noCol.roster.ok, noCol.sessions.error)
+  const noCodeCol = await loadCollectorDirectory({ getJson: async url => (/Supervisor/.test(decodeURIComponent(url)) ? { values: sheetRows.roster } : { values: [['session_id', 'collector_email'], ['s1', 'a@x.com']] }) })
+  ok('field_sessions without a collector_hr_code column: the sessions still load (emails work), there are simply no session codes', noCodeCol.sessions.ok && noCodeCol.sessions.byId.get('s1') === 'a@x.com' && noCodeCol.sessions.codeById.size === 0)
   const rosterDown = await loadCollectorDirectory({ getJson: async url => { if (/supervisor/i.test(decodeURIComponent(url))) throw new Error('Read failed (403): nope'); return { values: fieldRows } } })
   ok('a roster that cannot be read (403): roster fails with its reason, sessions still load', !rosterDown.roster.ok && /403/.test(rosterDown.roster.error) && rosterDown.sessions.ok)
   const second = []
