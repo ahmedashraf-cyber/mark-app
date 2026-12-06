@@ -28,6 +28,7 @@ import { capabilities } from '../hooks/useAdmin'
 import {
   readComparisonDetail, analyze, viewRows, summary, toCsv,
 } from '../utils/insightsData'
+import { loadCollectorDirectory, collectorEntries, directoryNote } from '../utils/insightsCollectors'
 
 const STEP_MS = 40
 const BIG_STEP_MS = 1000
@@ -123,6 +124,10 @@ function Analyzer({ onBack }) {
   // video panel
   const [panelOpen, setPanelOpen] = useState(false)
   const [active, setActive]       = useState(null)    // the group row that was clicked
+  // Who the runs belong to (roster names + collector emails), read after each Analyze. Display only: the analysis never waits for it.
+  const [collectorDir, setCollectorDir] = useState(null)
+  const dirToken = useRef(0), mounted = useRef(true)
+  useEffect(() => () => { mounted.current = false }, [])
   const videoRef = useRef(null)
   const wrapRef  = useRef(null)
   const pendingSeek = useRef(null)
@@ -259,6 +264,13 @@ function Analyzer({ onBack }) {
       setRan({ matchId:id, half })
       if (!res) { setStatus('nodata'); return }
       setResult(res); setStatus('ready')
+      const token = ++dirToken.current                               // an older answer must not replace a newer one
+      setCollectorDir(null)
+      loadCollectorDirectory().then(d => {
+        if (!mounted.current || token !== dirToken.current) return
+        setCollectorDir(d)
+        const note = directoryNote(d); if (note) console.warn('[MARK insights] ' + note)
+      })
     } catch (e) { setError(e?.message || String(e)); setStatus('initial') }
   }
 
@@ -351,6 +363,7 @@ function Analyzer({ onBack }) {
       <VideoPanel
         open={panelOpen}
         active={active}
+        collectorDir={collectorDir}
         videoRef={videoRef}
         wrapRef={wrapRef}
         fileRef={fileRef}
@@ -550,7 +563,7 @@ function Analyzer({ onBack }) {
 }
 
 // ── Video panel ─────────────────────────────────────────────────────────────
-function VideoPanel({ open, active, videoRef, wrapRef, fileRef, videoSrc, videoName,
+function VideoPanel({ open, active, collectorDir = null, videoRef, wrapRef, fileRef, videoSrc, videoName,
     videoMissing, playing, cur, dur, isFs, onClose, onChangeFile, onRemove,
     onFileChange, onLoadedMetadata, onTimeUpdate, onPlay, onPause,
     onTogglePlay, onSeekBy, onToggleFs, onSeekRange }) {
@@ -649,17 +662,26 @@ function VideoPanel({ open, active, videoRef, wrapRef, fileRef, videoSrc, videoN
                 <div>Timestamp: <b style={{ fontFamily:'JetBrains Mono,monospace' }}>{active.anchor_readable||'—'}</b></div>
                 <div>Frequency: <b>{active.count} / {active.contributingRuns?.length ?? '?'} runs ({active.pct}%)</b></div>
               </div>
-              {(active.contributingRuns?.length > 0) && (<>
-                <div style={{ fontSize:9, fontWeight:800, color:'var(--t-3)', letterSpacing:0.6,
-                  textTransform:'uppercase', margin:'12px 0 6px' }}>Collectors who made this mistake</div>
-                <div style={{ display:'flex', flexWrap:'wrap', gap:5 }}>
-                  {active.contributingRuns.map(r => (
-                    <span key={r} style={{ fontSize:10, padding:'3px 8px', borderRadius:5,
-                      background:'var(--bg-3)', border:'1px solid var(--b-1)',
-                      fontFamily:'JetBrains Mono,monospace' }}>{r}</span>
-                  ))}
-                </div>
-              </>)}
+              {(active.contributingRuns?.length > 0) && (() => {
+                // Who made it, once each (HR-code · Name, ×N for more than one run). The run ids are in the tooltip. The frequency above is
+                // still counted in RUNS and is not touched by this list.
+                const entries = collectorEntries(active, collectorDir), note = directoryNote(collectorDir)
+                return (<>
+                  <div style={{ fontSize:9, fontWeight:800, color:'var(--t-3)', letterSpacing:0.6,
+                    textTransform:'uppercase', margin:'12px 0 6px' }}>Collectors who made this mistake</div>
+                  {note && <div data-testid="collectors-note" style={{ fontSize:10, color:'var(--t-3)', marginBottom:6 }}>{note}</div>}
+                  <div data-testid="collectors-list" style={{ display:'flex', flexWrap:'wrap', gap:5 }}>
+                    {entries.map(e => (
+                      <span key={e.key} data-testid="collector-chip" title={e.title} style={{ fontSize:10, padding:'3px 8px', borderRadius:5,
+                        background:'var(--bg-3)', border:'1px solid var(--b-1)', fontFamily:'JetBrains Mono,monospace', cursor:'default' }}>
+                        {e.label}
+                        {e.mismatch && <span data-testid="collector-warn" style={{ marginLeft:4, color:'#FF9F0A' }}>⚠</span>}
+                        {e.count > 1 && <span data-testid="collector-count" style={{ marginLeft:5, color:'var(--p2)', fontWeight:700 }}>×{e.count}</span>}
+                      </span>
+                    ))}
+                  </div>
+                </>)
+              })()}
             </>)
           })()}
         </div>
