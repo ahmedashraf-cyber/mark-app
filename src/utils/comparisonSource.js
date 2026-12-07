@@ -113,6 +113,12 @@ export function createSource() {
      * still reachable. Whatever went wrong in the field-based lookup, a pasted
      * session_id works.
      */
+    /** Every collector session of the SAME match and half as a model (compared or not): the people a change to the model's alternates can affect. */
+    async collectorSessionsOf(model) {
+      const mid = norm(model.match_id), h = normHalf(model.half)
+      return (await getSessions()).filter(s => norm(s.match_id) === mid && normHalf(s.half) === h && !isModelRow(s) && norm(s.session_id) !== norm(model.session_id))
+    },
+
     async findById(sessionId) {
       const all = await getSessions()
       return all.find(s => norm(s.session_id) === norm(sessionId)) || null

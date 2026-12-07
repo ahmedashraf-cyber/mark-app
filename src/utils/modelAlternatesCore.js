@@ -11,8 +11,8 @@
  *              total_model_events, not in any module denominator, not as missing when absent.
  *   retire     removes the newest alternate/optional record for the same (model_session_id, event_seq).
  *
- * The tab is APPEND-ONLY. A record is never edited; the newest one for (model_session_id, event_seq) wins ("newest" = alt_added_at_iso,
- * then row order). That is why two people adding at the same moment cannot overwrite each other: both rows exist, one wins, the other is history.
+ * The tab is APPEND-ONLY. A record is never edited; the newest one for (model_session_id, event_seq) wins, and "newest" is the LAST ROW
+ * (never the timestamp: that is the author's own clock). That is why two people adding at the same moment cannot overwrite each other: both rows exist, one wins, the other is history.
  *
  * ORPHANS. The model editor can renumber or change a model's events. An alternate whose anchor (code and time at that event_seq) no
  * longer matches the model is IGNORED and reported, never attached to whatever event now has that number.
@@ -90,8 +90,9 @@ export function resolveAlternates(records, modelEvents, modelSessionId) {
   out.recordCount = mine.length
   if (!mine.length) return out
 
-  // newest record per event_seq: by alt_added_at_iso, then by position in the tab
-  mine.sort((a, b) => norm(a.r.alt_added_at_iso).localeCompare(norm(b.r.alt_added_at_iso)) || a.i - b.i)
+  // The NEWEST record per event_seq is the LAST ROW of the tab. The tab is append-only, so row order IS the order things happened, and it needs
+  // no clock. alt_added_at_iso comes from the author's own computer: a PC whose clock runs behind would make its Remove look older than the
+  // record it removes. The timestamp is for people reading the tab; it never decides anything. (So: do not sort this tab.)
   const newest = new Map()
   mine.forEach(({ r }) => newest.set(norm(r.event_seq), r))
 

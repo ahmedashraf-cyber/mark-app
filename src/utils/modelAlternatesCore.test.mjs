@@ -29,11 +29,14 @@ console.log('\nwhich records count')
 {
   ok('only THIS model\'s records', res([REC({ model_session_id: 'OTHER' })]).byEventSeq.size === 0 && res([REC()]).byEventSeq.size === 1)
   const newer = REC({ record_id: 'r2', alt_added_at_iso: '2026-12-02T10:00:00Z', alt_answer_json: J({ event_code: 'clearance', team: '', attrs: {} }) })
-  ok('the NEWEST record for an event_seq wins, whatever the row order', res([REC(), newer]).byEventSeq.get('1').event_code === 'clearance' && res([newer, REC()]).byEventSeq.get('1').event_code === 'clearance')
+  ok('the LAST ROW for an event_seq wins', res([REC(), newer]).byEventSeq.get('1').event_code === 'clearance')
+  ok('...and it is the ROW ORDER that decides, not the timestamp: a record appended later wins even when its timestamp is OLDER (a computer whose clock runs behind)', res([newer, REC()]).byEventSeq.get('1').event_code === 'interception')
   const same = [REC({ record_id: 'a', alt_answer_json: J({ event_code: 'one_a', attrs: {} }) }), REC({ record_id: 'b', alt_answer_json: J({ event_code: 'two_b', attrs: {} }) })]
-  ok('the same timestamp: the LATER ROW wins', res(same).byEventSeq.get('1').event_code === 'two_b')
+  ok('two records with the same timestamp: the LATER ROW wins', res(same).byEventSeq.get('1').event_code === 'two_b')
   const retire = REC({ record_id: 'r3', kind: 'retire', alt_added_at_iso: '2026-12-03T10:00:00Z', alt_answer_json: '' })
-  ok('a newer retire removes it, silently (it is not a warning)', res([REC(), retire]).byEventSeq.size === 0 && res([REC(), retire]).warnings.length === 0 && res([REC(), retire]).fingerprint === '')
+  const skewed = REC({ record_id: 'r9', kind: 'retire', alt_added_at_iso: '2020-01-01T00:00:00Z', alt_answer_json: '' })
+  ok('a Remove appended later works even from a computer whose clock is YEARS behind (its timestamp is older than the record it removes)', res([REC(), skewed]).byEventSeq.size === 0 && res([REC(), skewed]).warnings.length === 0 && res([REC(), skewed]).fingerprint === '')
+  ok('a later retire removes it, silently (it is not a warning)', res([REC(), retire]).byEventSeq.size === 0 && res([REC(), retire]).warnings.length === 0 && res([REC(), retire]).fingerprint === '')
   ok('adding one AFTER a retire brings it back', res([REC(), retire, REC({ record_id: 'r4', alt_added_at_iso: '2026-12-04T10:00:00Z' })]).byEventSeq.size === 1)
   ok('records are separated by event_seq: two alternates for two events both count', res([REC(), REC({ record_id: 'x', event_seq: '2', anchor_event_code: 'pass', anchor_video_time_ms: '15000' })]).byEventSeq.size === 2)
 }

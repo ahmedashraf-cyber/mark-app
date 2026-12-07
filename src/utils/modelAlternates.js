@@ -19,6 +19,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { FIELD_SHEET_ID } from '../config/fieldConfig'
 import { TAB_MODEL_ALTERNATES, ALTERNATE_COLUMNS, ALTERNATE_KINDS } from '../config/comparisonConfig'
 import { recordToRow } from './modelAlternatesCore'
+import { compare } from './compareEngine'
 
 const BASE = 'https://sheets.googleapis.com/v4/spreadsheets'
 const norm = v => String(v ?? '').trim()
@@ -90,4 +91,28 @@ export async function appendAlternateRecord(rec) {
     throw new Error(`The record ${rec.record_id} was sent but could not be confirmed in ${TAB_MODEL_ALTERNATES}. Reload the comparison before trying again.`)
   }
   return { recordId: rec.record_id, created }
+}
+
+/**
+ * How many collectors would get a DIFFERENT result if the model's alternates changed by this one record (an addition, a replacement or a
+ * retire) and they were compared again? It runs the engine twice per collector, in memory, on events already loaded: nothing is written,
+ * nothing stored changes. Alternates are decided per MODEL, so one record can change dozens of collectors; the confirmation dialog says how many.
+ *   collectors: [{ session, events }] for every collector of the model's match and half.
+ * A collector the engine cannot compare is counted in `failed`, never hidden and never fatal.
+ */
+export async function computeImpact({ modelSess, modelEvents, records, newRecord, collectors }) {
+  const run = (c, recs) => compare({ ...modelSess, session_id: modelSess.session_id }, modelEvents, { ...c.session, session_id: c.session.session_id }, c.events,
+    { modelSessionId: modelSess.session_id, runId: 'impact', alternateRecords: recs })
+  const sig = r => JSON.stringify([r.score, r.verdictCounts, r.detailRows.map(d => [d.model_event_seq, d.collector_event_seq, d.verdict, d.error_weight, d.matched_variant]), r.optionalMatches.map(o => o.event_seq)])
+  const before = Array.isArray(records) ? records : [], after = [...before, newRecord]
+  const list = Array.isArray(collectors) ? collectors : []
+  const out = { total: list.length, changed: 0, scoreChanged: 0, failed: 0 }
+  for (let i = 0; i < list.length; i++) {
+    try {
+      const a = run(list[i], before), b = run(list[i], after)
+      if (sig(a) !== sig(b)) { out.changed++; if (a.score !== b.score) out.scoreChanged++ }
+    } catch { out.failed++ }
+    if (i % 8 === 7) await new Promise(r => setTimeout(r, 0))     // let the page breathe on a large half
+  }
+  return out
 }

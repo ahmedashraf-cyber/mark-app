@@ -3,7 +3,7 @@
 globalThis.window = { __TAURI_INTERNALS__: { invoke: async () => 'test-token' } }
 const { FIELD_SHEET_ID } = await import('../config/fieldConfig.js')
 const { ALTERNATE_COLUMNS, TAB_MODEL_ALTERNATES, SCORES_COLUMNS, DETAIL_COLUMNS, ALGORITHM_VERSION, TOLERANCE_CONFIG_VERSION } = await import('../config/comparisonConfig.js')
-const { appendAlternateRecord } = await import('./modelAlternates.js')
+const { appendAlternateRecord, computeImpact } = await import('./modelAlternates.js')
 const { buildAlternateRecord, buildOptionalRecord, buildRetireRecord, resolveAlternates } = await import('./modelAlternatesCore.js')
 const { createSource } = await import('./comparisonSource.js')
 const { findExistingRun, writeComparisonResults } = await import('./comparisonSheet.js')
@@ -133,6 +133,45 @@ console.log('\nthe scores and detail tabs')
   ok('a row recorded with a blank fingerprint (a model without alternates): found for blank', (await findExistingRun('M1', 'C1', '')) !== null)
   S = makeSheet({ scores: [SCORES_COLUMNS.slice(), rowOf(SCORES_COLUMNS, { ...base, algorithm_version: '7', variants_fingerprint: '' })] })
   ok('the other three parts of the key still matter: an older algorithm is not a duplicate', (await findExistingRun('M1', 'C1', '')) === null)
+}
+
+console.log('\nhow many collectors a record would change (the number the confirmation dialog shows)')
+{
+  const MS = { session_id: 'M1', match_id: '1', half: '1H', is_model: '1', scope_event_ids: '' }
+  const mEv = [{ ...E(1, 'tackle', 10000) }, { ...E(2, 'pass', 15000) }]
+  const col = (id, evs) => ({ session: { session_id: id, match_id: '1', half: '1H', collector_hr_code: id }, events: evs })
+  const C1 = col('C1', [E(1, 'interception', 10100), E(2, 'pass', 15000)])        // tagged the alternate-to-be
+  const C2 = col('C2', [E(1, 'tackle', 10100), E(2, 'pass', 15000)])               // tagged the primary
+  const C3 = col('C3', [E(2, 'pass', 15000)])                                      // tagged neither (tackle missing)
+  const C4 = col('C4', [E(1, 'tackle', 10000), E(2, 'pass', 15000), E(3, 'foul', 30000, 'away')])   // an extra foul
+  const all = [C1, C2, C3, C4]
+  const alt = buildAlternateRecord({ modelSessionId: 'M1', primary: mEv[0], collectorEvent: E(1, 'interception', 10100), addedBy: 'me@hudl.com' })
+  let fetched = 0; globalThis.fetch = async () => { fetched++; throw new Error('the impact estimate must not touch the network') }
+  const imp = (records, newRecord, collectors = all) => computeImpact({ modelSess: MS, modelEvents: mEv, records, newRecord, collectors })
+  let r = await imp([], alt)
+  ok('ADDING an alternate (tackle -> interception): exactly the collector who tagged the interception changes, and its score; the other three do not', r.total === 4 && r.changed === 1 && r.scoreChanged === 1 && r.failed === 0, J(r))
+  const optRec = buildOptionalRecord({ modelSessionId: 'M1', collectorEvent: E(3, 'foul', 30000, 'away'), collectorSessionId: 'C4', addedBy: 'me@hudl.com' })
+  r = await imp([], optRec)
+  ok('ADDING an optional foul: only the collector who tagged that foul changes', r.changed === 1 && r.scoreChanged === 1 && r.total === 4, J(r))
+  const rec1 = Object.fromEntries(ALTERNATE_COLUMNS.map(c => [c, alt[c]]))
+  const retire = buildRetireRecord({ modelSessionId: 'M1', eventSeq: '1', anchorEventCode: 'tackle', anchorVideoTimeMs: '10000', addedBy: 'me@hudl.com', now: '2099-01-01T00:00:00Z' })
+  r = await imp([rec1], retire)
+  ok('RETIRING it: the same collector changes back (the estimate knows the records already in force)', r.changed === 1 && r.scoreChanged === 1, J(r))
+  r = await imp([], retire)
+  ok('retiring something that is not there changes nobody', r.changed === 0, J(r))
+  const same = buildAlternateRecord({ modelSessionId: 'M1', primary: mEv[0], collectorEvent: E(1, 'tackle', 10000), addedBy: 'me@hudl.com' })
+  r = await imp([], same)
+  ok('an "alternate" identical to the primary changes nobody', r.changed === 0 && r.scoreChanged === 0, J(r))
+  const orphan = { ...alt, anchor_video_time_ms: '9000' }
+  r = await imp([], orphan)
+  ok('a record that would be ignored (the model event is not where it says) changes nobody', r.changed === 0, J(r))
+  const many = await imp([], alt, [C1, C2, C3, C4, col('C5', C1.events), col('C6', C1.events)])
+  ok('three collectors who tagged the interception: 3 of 6 change', many.total === 6 && many.changed === 3 && many.scoreChanged === 3, J(many))
+  r = await imp([], alt, [C1, { session: { session_id: 'BAD' }, events: null }, C2])
+  ok('a collector the engine cannot compare is COUNTED as failed, the others are still counted, nothing throws', r.total === 3 && r.failed === 1 && r.changed === 1, J(r))
+  r = await imp([], alt, [])
+  ok('nobody to check: 0 of 0', r.total === 0 && r.changed === 0 && r.failed === 0)
+  ok('the inputs are not modified, and NO request of any kind was made (a fetch spy counted ' + fetched + ')', fetched === 0 && J(mEv) === J([E(1, 'tackle', 10000), E(2, 'pass', 15000)]) && C1.events.length === 2)
 }
 
 console.log(`\n${pass} passed, ${fail} failed`)

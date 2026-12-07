@@ -173,7 +173,14 @@ console.log('\norphans and bad records are ignored, and reported')
   const retired = run(m, c, [REC(), REC({ record_id: 'alt_2', kind: 'retire', alt_added_at_iso: '2026-12-02T10:00:00Z', alt_answer_json: '' })])
   ok('a newer retire record removes it', row(retired, 'tackle').verdict === 'wrong_event' && retired.variantsFingerprint === '' && retired.alternateWarnings.length === 0)
   const newer = run(m, c, [REC(), REC({ record_id: 'alt_3', alt_added_at_iso: '2026-12-03T10:00:00Z', alt_answer_json: JSON.stringify({ event_code: 'clearance', team: 'home', attrs: {} }) })])
-  ok('the NEWEST record wins: the alternate is now "clearance", so the interception is a wrong_event again', row(newer, 'tackle').verdict === 'wrong_event' && newer.alternateCount === 1)
+  ok('the LAST ROW wins: the alternate is now "clearance", so the interception is a wrong_event again', row(newer, 'tackle').verdict === 'wrong_event' && newer.alternateCount === 1)
+}
+
+console.log('\nthe order is the ROW order, not the clock')
+{
+  const m = [E(1, 'tackle', 10000)], c = [E(1, 'interception', 10100)]
+  const behind = run(m, c, [REC(), REC({ record_id: 'alt_9', kind: 'retire', alt_added_at_iso: '2019-01-01T00:00:00Z', alt_answer_json: '' })])
+  ok('a Remove appended after the alternate removes it even though its (wrong-clock) timestamp is years older', row(behind, 'tackle').verdict === 'wrong_event' && behind.variantsFingerprint === '' && behind.alternateCount === 0, J([row(behind, 'tackle').verdict, behind.alternateCount]))
 }
 
 console.log('\nthe fingerprint')

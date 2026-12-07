@@ -113,7 +113,8 @@ export const TAB_SCORES            = 'scores'
 // A model event can carry ONE alternate accepted answer, and a model can carry optional events. They live in THEIR OWN TAB, not in
 // field_events: Tag, Tag Editor, Halves and Audit read field_events with an exact header check, and the model editor deletes and
 // rewrites a model's rows, so anything stored there would break every Tag save or be erased by the next model save.
-// The tab is append-only: a record is never edited. The newest record for (model_session_id, event_seq) wins; kind 'retire' removes it.
+// The tab is append-only: a record is never edited. The newest record for (model_session_id, event_seq) wins, and newest means the LAST ROW
+// (alt_added_at_iso is the author's own clock and decides nothing); kind 'retire' removes it. Do not sort this tab.
 export const TAB_MODEL_ALTERNATES = 'model_alternates'
 export const ALTERNATE_SCHEMA_VERSION = '1'
 export const ALTERNATE_KINDS = ['alternate', 'optional', 'retire']

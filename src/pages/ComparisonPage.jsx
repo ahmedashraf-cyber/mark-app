@@ -28,7 +28,7 @@ import { CURRENT_VERSION } from '../hooks/useUpdateCheck'
 import { msToReadable } from '../utils/fieldSheetSync'
 import { ALGORITHM_VERSION } from '../config/comparisonConfig'
 import { isValidPreset, MSG as COMPARE_MSG } from '../utils/halvesCompare'
-import { appendAlternateRecord } from '../utils/modelAlternates'
+import { appendAlternateRecord, computeImpact } from '../utils/modelAlternates'
 import { canEditAlternates, buildAlternateRecord, buildOptionalRecord, buildRetireRecord } from '../utils/modelAlternatesCore'
 
 const SHEETS_BASE = `https://sheets.googleapis.com/v4/spreadsheets/${FIELD_SHEET_ID}`
@@ -454,7 +454,7 @@ export default function ComparisonPage({ onBack, preset = null }) {
       )
       console.log('[COMPARE] result:', compResult.score, compResult.verdictCounts)
       setResult({ ...compResult, runId })
-      loadedRef.current = { src, mSess, cSess, mEvents, cEvents }
+      loadedRef.current = { src, mSess, cSess, mEvents, cEvents, altRecords: alts.status === 'ok' ? alts.records : [] }
 
       // The pop-out needs videoMatchStatus, which only exists after compare(),
       // so it opens here rather than at file-pick time.
@@ -527,6 +527,7 @@ export default function ComparisonPage({ onBack, preset = null }) {
     const L = loadedRef.current; if (!L) return
     const alts = await L.src.getAlternates(L.mSess.session_id, { fresh: true })
     setAltState({ status: alts.status, error: alts.error || '' })
+    L.altRecords = alts.status === 'ok' ? alts.records : []
     const runId = `run_${Date.now()}_${Math.random().toString(36).slice(2,6)}`
     const r = compare({ ...L.mSess, session_id: L.mSess.session_id }, L.mEvents, { ...L.cSess, session_id: L.cSess.session_id }, L.cEvents,
       { modelSessionId: L.mSess.session_id, runId, alternateRecords: alts.status === 'ok' ? alts.records : [] })
@@ -535,7 +536,7 @@ export default function ComparisonPage({ onBack, preset = null }) {
   const eventBySeq = (list, seq) => list.find(e => String(e.event_seq ?? '').trim() === String(seq ?? '').trim()) || null
   const evText = e => `${e.event_code} · ${e.team || 'no team'} · ${msToReadable(e.video_time_ms)}`
   // Open the confirmation for ONE action; the record is built here so the dialog shows exactly what would be written.
-  function askAlt(kind, row, optional) {
+  function askAlt(kind, row, optional, warning) {
     const L = loadedRef.current; if (!L || !profile?.email) return
     try {
       let record, lines = [], title
@@ -553,6 +554,13 @@ export default function ComparisonPage({ onBack, preset = null }) {
         record = buildOptionalRecord({ modelSessionId: L.mSess.session_id, collectorEvent: coll, collectorSessionId: L.cSess.session_id, addedBy: profile.email })
         title = 'Accept as optional event'
         lines = [`Collector's event: ${evText(coll)}`, 'It becomes an OPTIONAL event of the model: a collector who tags it is not penalised, and one who does not is not marked missing. It counts in no denominator.']
+      } else if (warning) {
+        // an ignored record (orphaned or invalid): it changes no score, but it stays in the warnings until it is retired
+        record = buildRetireRecord({ modelSessionId: L.mSess.session_id, eventSeq: warning.event_seq, anchorEventCode: warning.recorded_event_code,
+          anchorVideoTimeMs: warning.recorded_video_time_ms, addedBy: profile.email })
+        title = 'Remove this ignored record'
+        lines = [`event_seq ${warning.event_seq}: recorded ${warning.recorded_event_code || '—'} at ${warning.recorded_video_time_ms || '—'} ms. ${warning.reason}.`,
+          'It is not used in any score now: removing it only clears this warning. Earlier records stay in the tab as history.']
       } else {
         const primary = optional ? null : eventBySeq(L.mEvents, row.model_event_seq)
         record = buildRetireRecord({ modelSessionId: L.mSess.session_id, eventSeq: optional ? optional.event_seq : row.model_event_seq,
@@ -560,8 +568,19 @@ export default function ComparisonPage({ onBack, preset = null }) {
         title = optional ? 'Remove this optional event' : 'Remove the alternate answer'
         lines = [optional ? `Optional event: ${optional.event_code} · ${msToReadable(optional.video_time_ms)}` : `Alternate of ${row.model_event_code}: ${row.alt_event_code}`, 'Earlier records stay in the tab as history.']
       }
-      setAltDialog({ kind, title, lines, record, error: '' })
+      setAltDialog({ kind, title, lines, record, error: '', impact: { status: 'computing' } })
+      estimateImpact(record)
     } catch (e) { setAltNote(e.message || String(e)) }
+  }
+  // How many collectors of this half would get a different result if this one record were in force and they were compared again.
+  async function estimateImpact(record) {
+    const L = loadedRef.current
+    const put = impact => setAltDialog(d => (d && d.record === record ? { ...d, impact } : d))
+    try {
+      const sessions = await L.src.collectorSessionsOf(L.mSess), collectors = []
+      for (const s of sessions) collectors.push({ session: s, events: await L.src.loadEvents(s.session_id) })
+      put({ status: 'ok', ...(await computeImpact({ modelSess: L.mSess, modelEvents: L.mEvents, records: L.altRecords, newRecord: record, collectors })) })
+    } catch (e) { put({ status: 'error', error: e?.message || String(e) }) }
   }
   async function confirmAlt() {
     const d = altDialog; if (!d) return
@@ -602,6 +621,14 @@ export default function ComparisonPage({ onBack, preset = null }) {
           <div className="card" style={{ width:480, maxWidth:'92vw', padding:20 }}>
             <div style={{ fontSize:14, fontWeight:700, marginBottom:8 }}>{altDialog.title}</div>
             {altDialog.lines.map((l, i) => <div key={i} style={{ fontSize:11, color:'var(--t-2)', lineHeight:1.5, marginBottom:4 }}>{l}</div>)}
+            {altDialog.impact && (
+              <div data-testid="alt-impact" style={{ fontSize:11, lineHeight:1.5, color:'var(--t-1)', margin:'8px 0', padding:'6px 10px', borderRadius:6, background:'rgba(100,210,255,0.07)', border:'1px solid rgba(100,210,255,0.25)' }}>
+                {altDialog.impact.status === 'computing' ? 'Checking how many collectors this affects…'
+                  : altDialog.impact.status === 'error' ? `Could not work out how many collectors this affects (${altDialog.impact.error}). You can still record it.`
+                  : altDialog.impact.changed === 0 ? `No collector's result of this match and half (${altDialog.impact.total} checked) would change.${altDialog.impact.failed ? ` ${altDialog.impact.failed} could not be checked.` : ''}`
+                  : <>If re-compared, <b>{altDialog.impact.changed} of {altDialog.impact.total}</b> collector{altDialog.impact.total === 1 ? '' : 's'} of this match and half would get a different result ({altDialog.impact.scoreChanged} a different score).{altDialog.impact.failed ? ` ${altDialog.impact.failed} could not be checked.` : ''} This is a decision about the MODEL, not about this collector. Stored runs never change; nothing is re-scored until someone compares again.</>}
+              </div>
+            )}
             <div data-testid="alt-dialog-sheetonly" style={{ fontSize:11, lineHeight:1.5, color:'#FFD60A', margin:'10px 0', padding:'6px 10px', borderRadius:6, background:'rgba(255,214,10,0.08)', border:'1px solid rgba(255,214,10,0.30)' }}>
               This is recorded in the Sheet only (tab model_alternates). Firestore is not updated. Nothing is written to the comparison results until you press "Write Results to Sheet".
             </div>
@@ -898,6 +925,7 @@ export default function ComparisonPage({ onBack, preset = null }) {
                   {result.alternateWarnings.map((w, i) => (
                     <div key={i} data-testid="alt-warning" style={{ marginLeft:12 }}>
                       event_seq {w.event_seq}: recorded {w.recorded_event_code || '—'} at {w.recorded_video_time_ms || '—'} ms — {w.reason}
+                      {canEditAlt && !altBusy && altState.status !== 'error' && <button data-testid="act-retire-warning" onClick={() => askAlt('retire', null, null, w)} style={{ ...selStyle, cursor:'pointer', fontSize:9, padding:'1px 6px', marginLeft:8 }}>Remove</button>}
                     </div>
                   ))}
                 </div>
