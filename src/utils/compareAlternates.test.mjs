@@ -78,6 +78,21 @@ console.log('\nbest of two: fewest error units, then the mildest verdict, then t
   ok('a drifted timestamp (1500 of 2000 ms) is wrong_timestamp for the alternate too: the same time penalty on both variants', rd.verdict === 'wrong_timestamp' && rd.matched_variant === 'alternate', J([rd.verdict, rd.matched_variant]))
 }
 
+console.log('\nthe alternate decides WHICH collector event is paired, not only how it is judged')
+{
+  // two candidates for the tackle: a "foul" 100 ms away and the "interception" 900 ms away (within tolerance)
+  const m = [E(1, 'tackle', 10000)], c = [E(1, 'foul', 10100), E(2, 'interception', 10900)]
+  const without = run(m, c), withAlt = run(m, c, [REC()])
+  ok('WITHOUT the alternate the closer foul is paired (a wrong_event) and the interception is an extra', row(without, 'tackle').collector_event_code === 'foul' && without.verdictCounts.extra_event === 1, J(without.detailRows.map(r => [r.verdict, r.collector_event_code])))
+  ok('WITH it the interception is paired (correct, via the alternate) and the foul is the extra: the alternate\'s code is a same-code candidate in the alignment', row(withAlt, 'tackle').collector_event_code === 'interception' && row(withAlt, 'tackle').verdict === 'correct' && row(withAlt, 'tackle').matched_variant === 'alternate' && withAlt.verdictCounts.extra_event === 1, J(withAlt.detailRows.map(r => [r.verdict, r.collector_event_code, r.matched_variant])))
+}
+
+console.log('\nthe algorithm version is NOT bumped (the duplicate key carries the change instead)')
+{
+  const { ALGORITHM_VERSION, TOLERANCE_CONFIG_VERSION } = await import('../config/comparisonConfig.js')
+  ok('ALGORITHM_VERSION is still "8" and TOLERANCE_CONFIG_VERSION still "2"', ALGORITHM_VERSION === '8' && TOLERANCE_CONFIG_VERSION === '2', ALGORITHM_VERSION + '/' + TOLERANCE_CONFIG_VERSION)
+}
+
 console.log('\nthe alternate\'s code counts as in scope')
 {
   const ms = { ...MS, scope_event_ids: 'tackle' }
