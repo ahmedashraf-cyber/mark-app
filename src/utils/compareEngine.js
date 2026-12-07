@@ -520,6 +520,7 @@ export function compare(sessA, eventsA, sessB, eventsB, config) {
       error_weight:          String(errorWeight),
       override_verdict: '', override_by: '', override_at_iso: '', resolution_status: '',
       matched_variant:       variant,                              // 'primary' | 'alternate' (written to the sheet)
+      model_event_seq: String(mEv.event_seq ?? ''), collector_event_seq: String(cEv.event_seq ?? ''),   // page only: which events this row is about
       ...(altOf(mEv) ? altInfo(altOf(mEv)) : {}),                  // page only
     })
   }
@@ -544,7 +545,7 @@ export function compare(sessA, eventsA, sessB, eventsB, config) {
       error_weight: '1',   // one missing event is one error
       model_shape: mEv.model_shape || '', attrs_differed: '',
       override_verdict: '', override_by: '', override_at_iso: '', resolution_status: '',
-      matched_variant: '', ...(altOf(mEv) ? altInfo(altOf(mEv)) : {}),
+      matched_variant: '', model_event_seq: String(mEv.event_seq ?? ''), ...(altOf(mEv) ? altInfo(altOf(mEv)) : {}),
     })
   }
 
@@ -568,7 +569,7 @@ export function compare(sessA, eventsA, sessB, eventsB, config) {
       error_weight: '1',   // one extra event is one error
       model_shape: '', attrs_differed: '',
       override_verdict: '', override_by: '', override_at_iso: '', resolution_status: '',
-      matched_variant: '',
+      matched_variant: '', collector_event_seq: String(cEv.event_seq ?? ''),
     })
   }
 

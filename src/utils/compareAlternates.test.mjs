@@ -44,6 +44,17 @@ console.log('\nan alternate with ANOTHER event code')
   ok('the page-only keys (has_alternate, alt_*) are NOT sheet columns, and matched_variant IS the last one', !DETAIL_COLUMNS.some(c => c === 'has_alternate' || c.startsWith('alt_')) && DETAIL_COLUMNS[DETAIL_COLUMNS.length - 1] === 'matched_variant', J(DETAIL_COLUMNS.slice(-3)))
 }
 
+console.log('\nthe MODULE is always the primary\'s (tackle is module B; the alternate "shot" is module A)')
+{
+  const m = [E(1, 'tackle', 10000)], c = [E(1, 'shot', 10100)]
+  const rec = REC({ alt_answer_json: JSON.stringify({ event_code: 'shot', team: 'home', attrs: {} }) })
+  const r = run(m, c, [rec]), plain = run(m, [E(1, 'tackle', 10100)])
+  ok('matched via the alternate, the row is filed under the PRIMARY (tackle, B): module B has 1 event and 1 correct, module A has none', r.detailRows[0].matched_variant === 'alternate' && r.detailRows[0].event_module === 'B' && r.moduleStats.B.events === 1 && r.moduleStats.B.correct === 1 && r.moduleStats.A.events === 0 && r.moduleStats.A.correct === 0, J([r.detailRows[0].event_module, r.moduleStats.B, r.moduleStats.A]))
+  ok('the module scores equal those of a collector who tagged the primary', r.moduleStats.B.score === plain.moduleStats.B.score && r.score === plain.score)
+  const miss = run(m, [], [rec])
+  ok('an unmatched event with an alternate is a plain missing_event in the PRIMARY\'s module, flagged "has alternate"', miss.detailRows[0].verdict === 'missing_event' && miss.detailRows[0].event_module === 'B' && miss.detailRows[0].has_alternate === true && miss.moduleStats.B.events === 1)
+}
+
 console.log('\nbest of two: fewest error units, then the mildest verdict, then the primary')
 {
   const mk = (pAttrs, aAttrs, cAttrs, cCode = 'tackle', aCode = 'tackle') => {
