@@ -109,6 +109,29 @@ export function computeScore(errors, modelEvents) {
 export const TAB_COMPARISON_DETAIL = 'comparison_detail'
 export const TAB_SCORES            = 'scores'
 
+// ── Alternate answers ──────────────────────────────────────────────────────────────────────────────────────────────────
+// A model event can carry ONE alternate accepted answer, and a model can carry optional events. They live in THEIR OWN TAB, not in
+// field_events: Tag, Tag Editor, Halves and Audit read field_events with an exact header check, and the model editor deletes and
+// rewrites a model's rows, so anything stored there would break every Tag save or be erased by the next model save.
+// The tab is append-only: a record is never edited. The newest record for (model_session_id, event_seq) wins; kind 'retire' removes it.
+export const TAB_MODEL_ALTERNATES = 'model_alternates'
+export const ALTERNATE_SCHEMA_VERSION = '1'
+export const ALTERNATE_KINDS = ['alternate', 'optional', 'retire']
+export const ALTERNATE_COLUMNS = [
+  'record_id',                  // alt_<epoch>_<rand>
+  'model_session_id',
+  'event_seq',                  // the primary's event_seq; for an optional event opt_<8 hex>
+  'kind',                       // alternate | optional | retire
+  'anchor_event_code',          // the PRIMARY's code when recorded (an optional event: its own); a changed model orphans the record
+  'anchor_video_time_ms',       // the PRIMARY's time when recorded (an optional event: its own)
+  'alt_answer_json',            // alternate: { event_code, team, attrs:{attr_*}, pair? }; optional: the whole event incl. video_time_ms
+  'is_optional',                // '1' for kind optional
+  'from_collector_session_id',  // optional events: the collector session the event was accepted from
+  'alt_added_by',               // signed-in email
+  'alt_added_at_iso',
+  'schema_version',
+]
+
 // ── comparison_detail columns ─────────────────────────────────────────────────
 export const DETAIL_COLUMNS = [
   'run_id',
@@ -141,6 +164,8 @@ export const DETAIL_COLUMNS = [
   // fault, where it is the number of attributes that differ — so an event with
   // three wrong attributes costs three errors while still being one row.
   'error_weight',
+  // Alternate answers (appended at the END): 'primary' or 'alternate' for a matched pair, blank for a missing or extra event.
+  'matched_variant',
 ]
 
 // ── scores columns ─────────────────────────────────────────────────────────────
@@ -183,4 +208,7 @@ export const SCORES_COLUMNS = [
   'd_score',        'd_correct',        'd_events',
   'to_score',       'to_correct',       'to_events',
   'pressure_score', 'pressure_correct', 'pressure_events',
+  // Alternate answers (appended at the END; nothing before this moves). The fingerprint is part of the duplicate key: it is blank for a
+  // model with no alternates, so every older run still matches. total_optional_events is information only (not in any denominator).
+  'variants_fingerprint', 'total_optional_events',
 ]

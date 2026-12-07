@@ -135,6 +135,9 @@ export function buildScoreRow(runId, modelSess, collectorSess, result) {
   }
   put('a','A'); put('b','B'); put('c','C')
   put('d','D'); put('to','TO'); put('pressure','PRESSURE')
+  // Alternate answers. The fingerprint is blank when the model has none; the optional count is information only (never a denominator).
+  row.variants_fingerprint  = String(result.variantsFingerprint || '')
+  row.total_optional_events = String(result.optionalEventCount || 0)
 
   // String(row[c] ?? '') below would turn a null into "null", so nulls are
   // normalised above rather than relying on the map.
@@ -154,7 +157,7 @@ function buildDetailRows(detailRows) {
  * Has this exact run already been written?
  *
  * Identity is model session + collector session + tolerance config + algorithm
- * version. Those four fully determine the output: same inputs and same rules
+ * version + the fingerprint of the model's alternate answers (blank when it has none). Those four fully determine the output: same inputs and same rules
  * give byte-identical rows, so a second write is pure noise in the sheet and
  * makes the cross-collector report double-count.
  *
@@ -163,7 +166,7 @@ function buildDetailRows(detailRows) {
  *
  * → the existing row as an object, or null
  */
-export async function findExistingRun(modelSessionId, collectorSessionId) {
+export async function findExistingRun(modelSessionId, collectorSessionId, variantsFingerprint = '') {
   const token = await getToken()
   const res = await fetch(`${BASE}/values/${encodeURIComponent(TAB_SCORES + '!A:ZZ')}`,
     { headers: { Authorization: `Bearer ${token}` } })
@@ -179,6 +182,9 @@ export async function findExistingRun(modelSessionId, collectorSessionId) {
     tolerance_config_version: String(TOLERANCE_CONFIG_VERSION),
     algorithm_version:        String(ALGORITHM_VERSION),
   }
+  // The fingerprint of the model's alternates is part of the identity: the same pair after an alternate was added or retired IS a new
+  // run. Blank means "no alternates", which is also what every older row (and an older sheet without the column) means.
+  const wantFp = String(variantsFingerprint || '')
 
   // newest first, so an identical re-run shows the most recent one
   for (let i = rows.length - 1; i >= 1; i--) {
@@ -186,6 +192,7 @@ export async function findExistingRun(modelSessionId, collectorSessionId) {
     const same = Object.entries(want).every(([k, v]) =>
       idx[k] !== undefined && String(r[idx[k]] ?? '') === v)
     if (!same) continue
+    if (String(idx.variants_fingerprint === undefined ? '' : (r[idx.variants_fingerprint] ?? '')) !== wantFp) continue
     return Object.fromEntries(hdr.map((h, j) => [h, r[j] ?? '']))
   }
   return null

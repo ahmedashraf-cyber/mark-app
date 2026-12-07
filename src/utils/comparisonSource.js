@@ -21,6 +21,7 @@
  */
 import { invoke } from '@tauri-apps/api/core'
 import { FIELD_SHEET_ID, FIELD_TAB_SESSIONS, FIELD_TAB_EVENTS } from '../config/fieldConfig'
+import { TAB_MODEL_ALTERNATES, ALTERNATE_COLUMNS } from '../config/comparisonConfig'
 
 const BASE = 'https://sheets.googleapis.com/v4/spreadsheets'
 const norm = v => String(v ?? '').trim()
@@ -54,11 +55,38 @@ async function readTab(tab) {
     .filter(o => o.session_id)
 }
 
+/**
+ * The model_alternates tab, for the Comparison page ONLY. It never throws: the page decides what an unreadable tab means.
+ *   status 'none'   the tab does not exist yet (nobody has recorded an alternate): not an error
+ *   status 'ok'     records (every row, any model) keyed by header name
+ *   status 'error'  the tab exists but cannot be used (read failed, or the header is not the one this version knows). The page then
+ *                   runs WITHOUT alternates but refuses to Write, because a score that silently lacks them must not be recorded.
+ */
+async function readAlternatesTab() {
+  let res
+  try {
+    res = await fetch(`${BASE}/${FIELD_SHEET_ID}/values/${encodeURIComponent(TAB_MODEL_ALTERNATES + '!A:ZZ')}`,
+      { headers: { Authorization: `Bearer ${await token()}` } })
+  } catch (e) { return { status: 'error', records: [], error: `Could not read ${TAB_MODEL_ALTERNATES}: ${e?.message || e}` } }
+  if (!res.ok) {
+    const body = await res.text().catch(() => '')
+    if (res.status === 400 && /Unable to parse range/i.test(body)) return { status: 'none', records: [] }
+    return { status: 'error', records: [], error: `Could not read ${TAB_MODEL_ALTERNATES} (${res.status})` }
+  }
+  const rows = (await res.json()).values || []
+  if (!rows.length) return { status: 'ok', records: [] }
+  const header = rows[0].map(norm)
+  const missing = ALTERNATE_COLUMNS.filter(c => !header.includes(c))
+  if (missing.length) return { status: 'error', records: [], error: `${TAB_MODEL_ALTERNATES} is missing the column${missing.length > 1 ? 's' : ''} ${missing.join(', ')}. Alternate answers are ignored until that is fixed.` }
+  return { status: 'ok', records: rows.slice(1).map(r => Object.fromEntries(header.map((h, i) => [h, norm(r[i])]))).filter(o => o.record_id) }
+}
+
 /** A per-run cache, so every lookup in one comparison sees one snapshot. */
 export function createSource() {
-  let sessions = null, events = null
+  let sessions = null, events = null, alternates = null
   const getSessions = async () => (sessions ||= await readTab(FIELD_TAB_SESSIONS))
   const getEvents   = async () => (events   ||= await readTab(FIELD_TAB_EVENTS))
+  const getAltTab   = async fresh => (fresh || !alternates ? (alternates = await readAlternatesTab()) : alternates)
 
   return {
     /**
@@ -96,6 +124,15 @@ export function createSource() {
       return all
         .filter(e => norm(e.session_id) === norm(sessionId))
         .sort((a, b) => (Number(a.video_time_ms) || 0) - (Number(b.video_time_ms) || 0))
+    },
+
+    /**
+     * The alternate-answer records of ONE model: { status, records, error? }. Read once per run like the other tabs; { fresh: true }
+     * re-reads (after the page has just recorded one, so nothing is stale).
+     */
+    async getAlternates(modelSessionId, { fresh = false } = {}) {
+      const t = await getAltTab(fresh)
+      return { status: t.status, error: t.error, records: t.records.filter(r => norm(r.model_session_id) === norm(modelSessionId)) }
     },
 
     /** For diagnostics when a lookup finds nothing. */

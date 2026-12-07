@@ -25,6 +25,7 @@
 import { toleranceFor, ERROR_VERDICTS, countErrors, computeScore } from '../config/comparisonConfig'
 import { classifyEventModuleSplit, MODULES_SPLIT } from './defectTypes'
 import { resolveScope } from './scopeResolve'
+import { resolveAlternates, variantEvent, optionalEvent } from './modelAlternatesCore'
 
 // ── Optimal assignment ────────────────────────────────────────────────────────
 // Shortest-augmenting-path assignment with row/column potentials (Jonker-Volgenant / "Hungarian"). Two rules that the first
@@ -190,6 +191,105 @@ function videoMatchStatus(sessA, sessB) {
   return 'ok'
 }
 
+/** What the page needs to show about an alternate on a row. These keys are NOT in DETAIL_COLUMNS, so they are never written to the sheet. */
+const altInfo = a => ({
+  has_alternate: true, alt_event_seq: a.event_seq, alt_event_code: a.event_code, alt_team: a.team,
+  alt_attrs: attrSummary({ ...a.attrs }).short, alt_attrs_full: attrSummary({ ...a.attrs }).full,
+  alt_added_by: a.added_by || '', alt_added_at_iso: a.added_at || '',
+})
+
+/** Mildness of a verdict, used only to choose between a model event's PRIMARY and ALTERNATE answer. */
+const VERDICT_RANK = { correct: 0, wrong_side: 1, missing_extra: 2, wrong_extra: 3, wrong_timestamp: 4, wrong_event: 5 }
+
+function classifyPair(mEv, cEv, delta, tol) {
+  // ── Attribute comparison ──────────────────────────────────────────────
+  // This used to be wrapped in:
+  //     if (mEv.groups || mEv.attr_extras || mEv.attr_outcome)
+  // `groups` is not a field on a sheet row at all, so the gate only opened
+  // when the model happened to populate extras or outcome. A separation_duel
+  // carries attr_direction and nothing else, so the whole block was skipped
+  // and attrs_differed came out empty — which is why wrong_extra was 0 on
+  // every run ever recorded.
+  //
+  // There is no reason to gate it: the per-column check below already skips
+  // any attribute the model left blank.
+  const attrsDiffered = []
+  const attrCols = Object.keys(mEv).filter(k => k.startsWith('attr_'))
+  let attrVerdict = null
+  for (const col of attrCols) {
+    const mVal = String(mEv[col] ?? '').trim()
+    const cVal = String(cEv[col] ?? '').trim()
+    // Model blank means the model did not specify it, so it is not assessed.
+    // A collector value there is extra detail, not an error.
+    if (mVal === '') continue
+    // Multi-select values are pipe-joined; order must not matter.
+    const mSet = mVal.split('|').map(x => x.trim()).filter(Boolean).sort().join('|')
+    const cSet = cVal.split('|').map(x => x.trim()).filter(Boolean).sort().join('|')
+    if (mSet === cSet) continue
+    attrsDiffered.push(col.replace('attr_', ''))
+    // wrong_extra outranks missing_extra: a wrong value is worse than an
+    // absent one, so one wrong value sets the verdict for the pair.
+    if (cSet === '') { if (attrVerdict === null) attrVerdict = 'missing_extra' }
+    else attrVerdict = 'wrong_extra'
+  }
+
+  // ── Verdict, most severe first ────────────────────────────────────────
+  //   wrong_side > wrong_timestamp > wrong_extra > missing_extra > correct
+  // One row per pair; attrs_differed lists every attribute that differs, so
+  // nothing is lost by reporting a single verdict.
+  const codeDiffers = cEv.event_code !== mEv.event_code
+  const teamDiffers  = !!(mEv.team && cEv.team && mEv.team !== cEv.team)
+  const timeDrifted  = delta > tol * 0.5 && delta <= tol
+
+  // ── Verdict, most severe first ────────────────────────────────────────
+  //   wrong_event > wrong_timestamp > wrong_extra/missing_extra > wrong_side
+  //
+  // NOTE ON ORDER — this departs from the hierarchy as written, deliberately.
+  // wrong_side is no longer scored, so placing it ABOVE the attribute faults
+  // would let it erase them: get the team wrong and your three wrong
+  // attributes would vanish from the score with it. Scored faults therefore
+  // outrank the unscored one, and wrong_side becomes the verdict only when
+  // nothing scoreable is wrong. Nothing is lost either way, because every
+  // fault is listed in attrs_differed regardless of which one names the row.
+  let verdict = 'correct'
+  if (codeDiffers)        verdict = 'wrong_event'
+  else if (timeDrifted)   verdict = 'wrong_timestamp'
+  else if (attrVerdict)   verdict = attrVerdict
+  else if (teamDiffers)   verdict = 'wrong_side'
+
+  // Faults that did not win the verdict are still recorded, so a feedback
+  // session can see everything that was wrong with one event.
+  if (codeDiffers && verdict !== 'wrong_event') attrsDiffered.unshift('event_code')
+  if (teamDiffers && verdict !== 'wrong_side')  attrsDiffered.push('team')
+
+  // ── How many errors this one pair represents ──────────────────────────
+  // An attribute fault costs ONE ERROR PER ATTRIBUTE, so an event with three
+  // wrong attributes is three errors, not one. Team and timestamp faults cost
+  // one each, because there is only one of each to get wrong.
+  //
+  // The pair still produces ONE detail row carrying the most severe verdict,
+  // with every difference listed in attrs_differed — the weight is what the
+  // score uses, the row is what you read.
+  //
+  // When the verdict is wrong_side or wrong_timestamp the attribute
+  // differences are recorded but NOT charged: the pair is already counted
+  // once for the more severe fault, and charging both would mean a single
+  // mis-set team costs more than the team error itself.
+  // wrong_side carries weight 0: recorded for feedback, never scored. A
+  // collector who tagged the right event at the right moment with the right
+  // detail but picked the wrong team made a metadata slip, not a collection
+  // error.
+  const errorWeight =
+    (verdict === 'correct' || verdict === 'wrong_side') ? 0
+    : (verdict === 'wrong_extra' || verdict === 'missing_extra')
+      // one error per differing attribute; event_code and team entries in
+      // attrsDiffered are annotations, not attribute faults, so they are
+      // excluded from the count
+      ? Math.max(1, attrsDiffered.filter(a => a !== 'event_code' && a !== 'team').length)
+      : 1
+  return { verdict, attrsDiffered, errorWeight }
+}
+
 // ── Main engine ───────────────────────────────────────────────────────────────
 /**
  * compare(sessA, eventsA, sessB, eventsB, config)
@@ -218,6 +318,15 @@ export function compare(sessA, eventsA, sessB, eventsB, config) {
   let   modelEvents   = isAModel ? [...eventsA] : [...eventsB]
   let   collEvents    = isAModel ? [...eventsB] : [...eventsA]
 
+  // ── Alternate answers ─────────────────────────────────────────────────────
+  // config.alternateRecords: the raw rows of the model_alternates tab (absent for every caller that does not use the feature, and for
+  // every model without records: then NOTHING below changes). resolveAlternates keeps only this model's newest, valid, still-anchored
+  // records and reports the rest as warnings.
+  const alt = Array.isArray(config.alternateRecords) && config.alternateRecords.length
+    ? resolveAlternates(config.alternateRecords, modelEvents, modelSess.session_id) : null
+  const hasAlt = !!(alt && (alt.byEventSeq.size || alt.optionals.length))
+  const altOf = ev => (hasAlt ? alt.byEventSeq.get(String(ev.event_seq ?? '').trim()) || null : null)
+
   // ── Scope ─────────────────────────────────────────────────────────────────
   // A model can cover some event TYPES. The sheet's scope value is not always a list of types ("Duels", "TagOnce", a label such as
   // "Pressure start"): resolveScope turns it into a filter ONLY when every part of it is a real event type, otherwise there is NO
@@ -230,7 +339,8 @@ export function compare(sessA, eventsA, sessB, eventsB, config) {
   const allCollectorEventCount = collEvents.length
   const scope = resolveScope(modelSess.scope_event_ids)
   const scopeIds = scope.mode === 'codes' ? scope.codes : []
-  const inScope = new Set([...scopeIds, ...modelEvents.map(e => e.event_code)])
+  const altCodes = hasAlt ? [...alt.byEventSeq.values(), ...alt.optionals].map(a => a.event_code) : []
+  const inScope = new Set([...scopeIds, ...modelEvents.map(e => e.event_code), ...altCodes])
   const outOfScope = scope.mode === 'codes' ? collEvents.filter(e => !inScope.has(e.event_code)) : []
   if (outOfScope.length) collEvents = collEvents.filter(e => inScope.has(e.event_code))
 
@@ -244,8 +354,11 @@ export function compare(sessA, eventsA, sessB, eventsB, config) {
   const timeSource = chooseTimeSource(modelEvents, collEvents)
   const alignTime  = ev => alignTimeWith(ev, timeSource)
 
+  // The alternate version of each model event (null when it has none)
+  const altEv = modelEvents.map(m => { const a = altOf(m); return a ? variantEvent(m, a) : null })
+
   // Build cost matrix: rows = model events, cols = collector events
-  const costs = modelEvents.map(mEv => {
+  const costs = modelEvents.map((mEv, mi) => {
     const tol = toleranceFor(mEv.event_code)
     const mT  = alignTime(mEv)
     return collEvents.map(cEv => {
@@ -266,11 +379,18 @@ export function compare(sessA, eventsA, sessB, eventsB, config) {
       // time, the latter saves. Without that, a mis-coded event 50ms away would
       // steal the pairing from the correct code 1.5s away and manufacture a
       // missing+extra out of a clean match.
-      const codeCost = (cEv.event_code === mEv.event_code) ? 0 : W.CODE
+      let codeCost = (cEv.event_code === mEv.event_code) ? 0 : W.CODE
       // Team only settles an EXACT tie in time: all the nudges together stay
       // below half a millisecond (assignmentWeights), so it can never outweigh
       // a real time difference, however many events there are.
-      const teamBonus = (mEv.team === cEv.team) ? 0 : W.TEAM
+      let teamBonus = (mEv.team === cEv.team) ? 0 : W.TEAM
+      const aV = altEv[mi]
+      if (aV) {
+        // the cheaper of the two accepted answers: a collector who tagged the ALTERNATE's event code at this moment is a same-code
+        // candidate, not a wrong_event. Same time, same tolerance: only code and team can differ.
+        const c2 = (cEv.event_code === aV.event_code) ? 0 : W.CODE, t2 = (aV.team === cEv.team) ? 0 : W.TEAM
+        if (c2 + t2 < codeCost + teamBonus) { codeCost = c2; teamBonus = t2 }
+      }
       return codeCost + delta + teamBonus
     })
   })
@@ -284,6 +404,55 @@ export function compare(sessA, eventsA, sessB, eventsB, config) {
 
   const matchedModelIdxs     = new Set(validPairs.map(([mi]) => mi))
   const matchedCollectorIdxs = new Set(validPairs.map(([,ci]) => ci))
+
+  // ── Stage 3b: optional events — a SECOND, separate alignment ──────────────────────────────────────────────────────────
+  // Optional events are aligned only against the collector events the mandatory alignment LEFT OVER, and only on the same event code
+  // within tolerance. They are not in the first alignment at all, so they cannot take a mandatory event's partner, and they cannot push
+  // one onto a worse partner either: the mandatory pairs above are final before an optional event is looked at.
+  const optionalTaken = new Set(), optionalMatches = [], optionalUnused = [], optionalWarnings = []
+  const optSummary = o => ({ event_seq: o.event_seq, event_code: o.event_code, team: o.team, video_time_ms: String(o.video_time_ms),
+    attrs: attrSummary({ ...o.attrs }).short, attrs_full: attrSummary({ ...o.attrs }).full, added_by: o.added_by || '', added_at_iso: o.added_at || '',
+    from_collector_session_id: o.from_collector_session_id || '' })
+  if (hasAlt && alt.optionals.length) {
+    const left = []; collEvents.forEach((_, ci) => { if (!matchedCollectorIdxs.has(ci)) left.push(ci) })
+    const usable = []
+    for (const o of alt.optionals) {
+      const oEv = optionalEvent(o)
+      if (timeSource === 'half_start' && !hasHalfStart(oEv)) {
+        optionalWarnings.push({ record_id: o.record_id, event_seq: o.event_seq, kind: 'optional',
+          reason: 'this optional event has no time from half start, so it cannot be aligned with these two sessions',
+          recorded_event_code: o.event_code, recorded_video_time_ms: String(o.video_time_ms) })
+        continue
+      }
+      usable.push({ o, oEv })
+    }
+    const taken = new Set()
+    if (usable.length && left.length) {
+      const W2 = assignmentWeights(Math.min(usable.length, left.length), usable.reduce((mx, u) => Math.max(mx, toleranceFor(u.oEv.event_code)), 0))
+      const costs2 = usable.map(({ oEv }) => {
+        const tol = toleranceFor(oEv.event_code), oT = alignTime(oEv)
+        return left.map(ci => {
+          const cEv = collEvents[ci]
+          if (cEv.event_code !== oEv.event_code) return W2.OUT
+          const delta = Math.abs(oT.ms - alignTime(cEv).ms)
+          if (delta > tol) return W2.OUT
+          return delta + ((oEv.team === cEv.team) ? 0 : W2.TEAM)
+        })
+      })
+      for (const [r, c] of solveAssignment(costs2)) {
+        if (!(costs2[r][c] < W2.OUT)) continue
+        const { o, oEv } = usable[r], ci = left[c], cEv = collEvents[ci]
+        const delta = Math.abs(alignTime(oEv).ms - alignTime(cEv).ms)
+        // never charged: this only LISTS how the collector's event differs from the optional one
+        const diff = classifyPair(oEv, cEv, delta, toleranceFor(oEv.event_code))
+        optionalTaken.add(ci); taken.add(r)
+        optionalMatches.push({ ...optSummary(o), collector_event_code: cEv.event_code, collector_team: cEv.team || '',
+          collector_attrs: attrSummary(cEv).short, collector_attrs_full: attrSummary(cEv).full,
+          collector_video_time_ms: cEv.video_time_ms || '', delta_ms: String(delta), attrs_differed: diff.attrsDiffered.slice() })
+      }
+    }
+    usable.forEach(({ o }, r) => { if (!taken.has(r)) optionalUnused.push(optSummary(o)) })
+  }
 
   // ── Stage 4: Classify ─────────────────────────────────────────────────────
   const detailRows = []
@@ -302,91 +471,18 @@ export function compare(sessA, eventsA, sessB, eventsB, config) {
     const delta = Math.abs(mT.ms - cT.ms)
     const tol   = toleranceFor(mEv.event_code)
 
-    // ── Attribute comparison ──────────────────────────────────────────────
-    // This used to be wrapped in:
-    //     if (mEv.groups || mEv.attr_extras || mEv.attr_outcome)
-    // `groups` is not a field on a sheet row at all, so the gate only opened
-    // when the model happened to populate extras or outcome. A separation_duel
-    // carries attr_direction and nothing else, so the whole block was skipped
-    // and attrs_differed came out empty — which is why wrong_extra was 0 on
-    // every run ever recorded.
-    //
-    // There is no reason to gate it: the per-column check below already skips
-    // any attribute the model left blank.
-    const attrsDiffered = []
-    const attrCols = Object.keys(mEv).filter(k => k.startsWith('attr_'))
-    let attrVerdict = null
-    for (const col of attrCols) {
-      const mVal = String(mEv[col] ?? '').trim()
-      const cVal = String(cEv[col] ?? '').trim()
-      // Model blank means the model did not specify it, so it is not assessed.
-      // A collector value there is extra detail, not an error.
-      if (mVal === '') continue
-      // Multi-select values are pipe-joined; order must not matter.
-      const mSet = mVal.split('|').map(x => x.trim()).filter(Boolean).sort().join('|')
-      const cSet = cVal.split('|').map(x => x.trim()).filter(Boolean).sort().join('|')
-      if (mSet === cSet) continue
-      attrsDiffered.push(col.replace('attr_', ''))
-      // wrong_extra outranks missing_extra: a wrong value is worse than an
-      // absent one, so one wrong value sets the verdict for the pair.
-      if (cSet === '') { if (attrVerdict === null) attrVerdict = 'missing_extra' }
-      else attrVerdict = 'wrong_extra'
+    // The verdict, the attribute faults and the error weight of ONE pair live in classifyPair (unchanged logic, moved so a model event
+    // that has an alternate answer can be judged against both variants). A model event WITHOUT an alternate takes exactly the path it always did.
+    let cls = classifyPair(mEv, cEv, delta, tol)
+    let variant = 'primary'
+    const aEv = altEv[mi]
+    if (aEv) {
+      // The alternate shares the primary's timestamp and tolerance, so the time drift is identical for both variants; they can only
+      // differ in event code, attributes and team. Best = fewest error units, then the mildest verdict, then the primary on a tie.
+      const c2 = classifyPair(aEv, cEv, delta, tol)
+      if (c2.errorWeight < cls.errorWeight || (c2.errorWeight === cls.errorWeight && VERDICT_RANK[c2.verdict] < VERDICT_RANK[cls.verdict])) { cls = c2; variant = 'alternate' }
     }
-
-    // ── Verdict, most severe first ────────────────────────────────────────
-    //   wrong_side > wrong_timestamp > wrong_extra > missing_extra > correct
-    // One row per pair; attrs_differed lists every attribute that differs, so
-    // nothing is lost by reporting a single verdict.
-    const codeDiffers = cEv.event_code !== mEv.event_code
-    const teamDiffers  = !!(mEv.team && cEv.team && mEv.team !== cEv.team)
-    const timeDrifted  = delta > tol * 0.5 && delta <= tol
-
-    // ── Verdict, most severe first ────────────────────────────────────────
-    //   wrong_event > wrong_timestamp > wrong_extra/missing_extra > wrong_side
-    //
-    // NOTE ON ORDER — this departs from the hierarchy as written, deliberately.
-    // wrong_side is no longer scored, so placing it ABOVE the attribute faults
-    // would let it erase them: get the team wrong and your three wrong
-    // attributes would vanish from the score with it. Scored faults therefore
-    // outrank the unscored one, and wrong_side becomes the verdict only when
-    // nothing scoreable is wrong. Nothing is lost either way, because every
-    // fault is listed in attrs_differed regardless of which one names the row.
-    let verdict = 'correct'
-    if (codeDiffers)        verdict = 'wrong_event'
-    else if (timeDrifted)   verdict = 'wrong_timestamp'
-    else if (attrVerdict)   verdict = attrVerdict
-    else if (teamDiffers)   verdict = 'wrong_side'
-
-    // Faults that did not win the verdict are still recorded, so a feedback
-    // session can see everything that was wrong with one event.
-    if (codeDiffers && verdict !== 'wrong_event') attrsDiffered.unshift('event_code')
-    if (teamDiffers && verdict !== 'wrong_side')  attrsDiffered.push('team')
-
-    // ── How many errors this one pair represents ──────────────────────────
-    // An attribute fault costs ONE ERROR PER ATTRIBUTE, so an event with three
-    // wrong attributes is three errors, not one. Team and timestamp faults cost
-    // one each, because there is only one of each to get wrong.
-    //
-    // The pair still produces ONE detail row carrying the most severe verdict,
-    // with every difference listed in attrs_differed — the weight is what the
-    // score uses, the row is what you read.
-    //
-    // When the verdict is wrong_side or wrong_timestamp the attribute
-    // differences are recorded but NOT charged: the pair is already counted
-    // once for the more severe fault, and charging both would mean a single
-    // mis-set team costs more than the team error itself.
-    // wrong_side carries weight 0: recorded for feedback, never scored. A
-    // collector who tagged the right event at the right moment with the right
-    // detail but picked the wrong team made a metadata slip, not a collection
-    // error.
-    const errorWeight =
-      (verdict === 'correct' || verdict === 'wrong_side') ? 0
-      : (verdict === 'wrong_extra' || verdict === 'missing_extra')
-        // one error per differing attribute; event_code and team entries in
-        // attrsDiffered are annotations, not attribute faults, so they are
-        // excluded from the count
-        ? Math.max(1, attrsDiffered.filter(a => a !== 'event_code' && a !== 'team').length)
-        : 1
+    const { verdict, attrsDiffered, errorWeight } = cls
 
     // OCCURRENCES here — one per pair — so the score card reports what actually
     // happened. Conflating this with the score's error units was a mistake:
@@ -423,6 +519,8 @@ export function compare(sessA, eventsA, sessB, eventsB, config) {
       attrs_differed:        attrsDiffered.join('|'),
       error_weight:          String(errorWeight),
       override_verdict: '', override_by: '', override_at_iso: '', resolution_status: '',
+      matched_variant:       variant,                              // 'primary' | 'alternate' (written to the sheet)
+      ...(altOf(mEv) ? altInfo(altOf(mEv)) : {}),                  // page only
     })
   }
 
@@ -446,12 +544,13 @@ export function compare(sessA, eventsA, sessB, eventsB, config) {
       error_weight: '1',   // one missing event is one error
       model_shape: mEv.model_shape || '', attrs_differed: '',
       override_verdict: '', override_by: '', override_at_iso: '', resolution_status: '',
+      matched_variant: '', ...(altOf(mEv) ? altInfo(altOf(mEv)) : {}),
     })
   }
 
   // Unmatched collector events → extra
   for (let ci = 0; ci < collEvents.length; ci++) {
-    if (matchedCollectorIdxs.has(ci)) continue
+    if (matchedCollectorIdxs.has(ci) || optionalTaken.has(ci)) continue
     const cEv = collEvents[ci]
     verdictCounts.extra_event++
     errorUnits += 1   // one extra event is one error
@@ -469,6 +568,7 @@ export function compare(sessA, eventsA, sessB, eventsB, config) {
       error_weight: '1',   // one extra event is one error
       model_shape: '', attrs_differed: '',
       override_verdict: '', override_by: '', override_at_iso: '', resolution_status: '',
+      matched_variant: '',
     })
   }
 
@@ -541,5 +641,12 @@ export function compare(sessA, eventsA, sessB, eventsB, config) {
     scopeWarning: scope.warning,                          // shown on the page when the scope could not be applied
     outOfScope,                                           // not scored, not written to the sheet
     outOfScopeCount: outOfScope.length,
+    // Alternate answers. Page-only except variantsFingerprint and optionalEventCount, which the scores row records.
+    variantsFingerprint: alt ? alt.fingerprint : '',
+    alternateCount: alt ? alt.byEventSeq.size : 0,
+    optionalEventCount: alt ? alt.optionals.length : 0,          // active optional events: NOT in modelEventCount or any denominator
+    optionalMatches,                                              // computed from the current alternates; never written to the sheet
+    optionalUnused,
+    alternateWarnings: [...(alt ? alt.warnings : []), ...optionalWarnings],
   }
 }
