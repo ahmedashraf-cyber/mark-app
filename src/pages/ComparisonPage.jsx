@@ -28,7 +28,7 @@ import { CURRENT_VERSION } from '../hooks/useUpdateCheck'
 import { msToReadable } from '../utils/fieldSheetSync'
 import { ALGORITHM_VERSION } from '../config/comparisonConfig'
 import { isValidPreset, MSG as COMPARE_MSG } from '../utils/halvesCompare'
-import { appendAlternateRecord, computeImpact } from '../utils/modelAlternates'
+import { appendAlternateRecord, computeImpact, recordedNote } from '../utils/modelAlternates'
 import { canEditAlternates, buildAlternateRecord, buildOptionalRecord, buildRetireRecord } from '../utils/modelAlternatesCore'
 
 const SHEETS_BASE = `https://sheets.googleapis.com/v4/spreadsheets/${FIELD_SHEET_ID}`
@@ -99,6 +99,7 @@ export default function ComparisonPage({ onBack, preset = null }) {
   const [altDialog, setAltDialog] = useState(null)
   const [altBusy,   setAltBusy]   = useState(false)
   const [altNote,   setAltNote]   = useState('')
+  const impactToken = useRef(0)           // the "how many collectors" figure is worked out in the background; closing the dialog or pressing Record cancels it
 
   const [matchId,      setMatchId]      = useState('')
   const [half,         setHalf]         = useState('')
@@ -574,21 +575,27 @@ export default function ComparisonPage({ onBack, preset = null }) {
   }
   // How many collectors of this half would get a different result if this one record were in force and they were compared again.
   async function estimateImpact(record) {
-    const L = loadedRef.current
-    const put = impact => setAltDialog(d => (d && d.record === record ? { ...d, impact } : d))
+    const L = loadedRef.current, my = ++impactToken.current, stopped = () => impactToken.current !== my
+    const put = impact => { if (!stopped()) setAltDialog(d => (d && d.record === record ? { ...d, impact } : d)) }
     try {
       const sessions = await L.src.collectorSessionsOf(L.mSess), collectors = []
-      for (const s of sessions) collectors.push({ session: s, events: await L.src.loadEvents(s.session_id) })
-      put({ status: 'ok', ...(await computeImpact({ modelSess: L.mSess, modelEvents: L.mEvents, records: L.altRecords, newRecord: record, collectors })) })
+      for (let i = 0; i < sessions.length; i++) {
+        if (stopped()) return
+        collectors.push({ session: sessions[i], events: await L.src.loadEvents(sessions[i].session_id) })
+        if (i % 6 === 5) await new Promise(r => setTimeout(r, 0))     // gathering the events of a big half must not freeze the dialog either
+      }
+      const out = await computeImpact({ modelSess: L.mSess, modelEvents: L.mEvents, records: L.altRecords, newRecord: record, collectors, shouldStop: stopped })
+      if (!out.cancelled) put({ status: 'ok', ...out })
     } catch (e) { put({ status: 'error', error: e?.message || String(e) }) }
   }
   async function confirmAlt() {
     const d = altDialog; if (!d) return
+    impactToken.current++                                    // Record never waits for the figure: stop calculating it
     setAltBusy(true)
     try {
-      await appendAlternateRecord(d.record)
+      const out = await appendAlternateRecord(d.record)
       setAltDialog(null)
-      await recompute(d.kind === 'retire' ? 'Removed. This run was recomputed without it.' : 'Recorded. This run was recomputed with it. Nothing has been written to the results: press "Write Results to Sheet" to record this score.')
+      await recompute(recordedNote(d.kind, out))
     } catch (e) { setAltDialog(x => ({ ...x, error: e.message || String(e) })) }
     finally { setAltBusy(false) }
   }
@@ -634,7 +641,7 @@ export default function ComparisonPage({ onBack, preset = null }) {
             </div>
             {altDialog.error && <div data-testid="alt-dialog-error" style={{ fontSize:11, color:'#FF453A', marginBottom:8, whiteSpace:'pre-wrap' }}>{altDialog.error}</div>}
             <div style={{ display:'flex', gap:8, justifyContent:'flex-end' }}>
-              <button data-testid="alt-cancel" onClick={() => setAltDialog(null)} disabled={altBusy} style={{ ...selStyle, cursor:'pointer', fontSize:11, padding:'6px 14px' }}>Cancel</button>
+              <button data-testid="alt-cancel" onClick={() => { impactToken.current++; setAltDialog(null) }} disabled={altBusy} style={{ ...selStyle, cursor:'pointer', fontSize:11, padding:'6px 14px' }}>Cancel</button>
               <button data-testid="alt-confirm" className="btn-orange" onClick={confirmAlt} disabled={altBusy} style={{ padding:'6px 16px', fontSize:11 }}>{altBusy ? 'Recording…' : 'Record'}</button>
             </div>
           </div>

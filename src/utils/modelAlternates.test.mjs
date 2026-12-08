@@ -3,7 +3,7 @@
 globalThis.window = { __TAURI_INTERNALS__: { invoke: async () => 'test-token' } }
 const { FIELD_SHEET_ID } = await import('../config/fieldConfig.js')
 const { ALTERNATE_COLUMNS, TAB_MODEL_ALTERNATES, SCORES_COLUMNS, DETAIL_COLUMNS, ALGORITHM_VERSION, TOLERANCE_CONFIG_VERSION } = await import('../config/comparisonConfig.js')
-const { appendAlternateRecord, computeImpact } = await import('./modelAlternates.js')
+const { appendAlternateRecord, computeImpact, nextRowSeq, recordedNote } = await import('./modelAlternates.js')
 const { buildAlternateRecord, buildOptionalRecord, buildRetireRecord, resolveAlternates } = await import('./modelAlternatesCore.js')
 const { createSource } = await import('./comparisonSource.js')
 const { findExistingRun, writeComparisonResults } = await import('./comparisonSheet.js')
@@ -35,7 +35,7 @@ function makeSheet(tabs = {}) {
       return j(200, { values: range === '1:1' ? rows.slice(0, 1).map(r => r.map(String)) : rows.map(r => r.map(String)) })
     }
     if (method === 'PUT' && range === '1:1') { rows[0] = body.values[0].map(String); return j(200, {}) }
-    if (method === 'POST' && app) { if (!S.dropAppends) body.values.forEach(r => rows.push(r.map(String))); return j(200, { updates: { updatedRows: body.values.length } }) }
+    if (method === 'POST' && app) { if (S.beforeAppend) { S.beforeAppend(); S.beforeAppend = null } if (!S.dropAppends) body.values.forEach(r => rows.push(r.map(String))); return j(200, { updates: { updatedRows: body.values.length } }) }
     return j(400, 'unsupported')
   }
   return S
@@ -84,7 +84,7 @@ console.log('\nwriting a record')
   ok('a header that is not exactly ours: NOTHING is written, and the error names the column', err && /Header mismatch/.test(err.message) && /col 4: expected "kind", found "type"/.test(err.message) && appends(S).length === 0, err?.message)
   S = makeSheet({ [TAB_MODEL_ALTERNATES]: [ALTERNATE_COLUMNS.concat(['extra'])] }); err = null
   try { await appendAlternateRecord(mkRec()) } catch (e) { err = e }
-  ok('an extra column is a mismatch too (count named)', err && /count: expected 12, found 13/.test(err.message) && appends(S).length === 0)
+  ok('an extra column is a mismatch too (count named)', err && new RegExp(`count: expected ${ALTERNATE_COLUMNS.length}, found ${ALTERNATE_COLUMNS.length + 1}`).test(err.message) && appends(S).length === 0)
   S = makeSheet({}); err = null
   try { await appendAlternateRecord(mkRec({ addedBy: 'x@gmail.com' })) } catch (e) { err = e }
   ok('a non-@hudl.com author is refused BEFORE any request is made', err && /@hudl\.com/.test(err.message) && S.calls.length === 0, err?.message)
@@ -103,6 +103,60 @@ console.log('\nwriting a record')
   ok('the tab cannot be created: a plain error and nothing written', err && /Could not create/.test(err.message) && appends(S).length === 0, err?.message)
 }
 
+console.log('\nthe sequence: assigned by the writer, per model, stored in the row, verified on read-back')
+{
+  let S = makeSheet({})
+  const mk = (model, seqEv, code = 'interception') => buildAlternateRecord({ modelSessionId: model, primary: E(seqEv, 'tackle', 10000), collectorEvent: E(4, code, 10100), addedBy: 'me@hudl.com' })
+  const o1 = await appendAlternateRecord(mk('M1', 1)), o2 = await appendAlternateRecord(mk('M1', 1, 'clearance')), o3 = await appendAlternateRecord(mk('M2', 1))
+  const col = n => S.tabs[TAB_MODEL_ALTERNATES].slice(1).map(r => r[ALTERNATE_COLUMNS.indexOf(n)])
+  ok('the first record of a model is row_seq 1, the next 2; ANOTHER model starts again at 1 (a per-model counter)', o1.rowSeq === 1 && o2.rowSeq === 2 && o3.rowSeq === 1 && J(col('row_seq')) === J(['1', '2', '1']), J(col('row_seq')))
+  ok('the number is stored IN the row, and the caller cannot choose it (a row_seq put on the record is replaced)', await (async () => { const r = { ...mk('M1', 1), row_seq: '999' }; const o = await appendAlternateRecord(r); return o.rowSeq === 3 && col('row_seq').slice(-1)[0] === '3' })())
+  ok('no collision when nobody else wrote at the same time', o1.collided === false && o2.collided === false)
+  const records = () => S.tabs[TAB_MODEL_ALTERNATES].slice(1).map(r => Object.fromEntries(ALTERNATE_COLUMNS.map((c, i) => [c, r[i]])))
+  const before = resolveAlternates(records(), [E(1, 'tackle', 10000)], 'M1')
+  S.tabs[TAB_MODEL_ALTERNATES] = [S.tabs[TAB_MODEL_ALTERNATES][0], ...S.tabs[TAB_MODEL_ALTERNATES].slice(1).reverse()]
+  const after = resolveAlternates(records(), [E(1, 'tackle', 10000)], 'M1')
+  ok('SORTING THE TAB (here: the rows reversed) changes nothing: the newest alternate of M1 is still the one with row_seq 3', J([...before.byEventSeq]) === J([...after.byEventSeq]) && after.byEventSeq.get('1').event_code === 'interception' && before.fingerprint === after.fingerprint && before.fingerprint !== '')
+  await appendAlternateRecord(buildRetireRecord({ modelSessionId: 'M1', eventSeq: '1', anchorEventCode: 'tackle', anchorVideoTimeMs: '10000', addedBy: 'me@hudl.com' }))
+  S.tabs[TAB_MODEL_ALTERNATES] = [S.tabs[TAB_MODEL_ALTERNATES][0], ...S.tabs[TAB_MODEL_ALTERNATES].slice(1).sort((a, b) => String(a[0]).localeCompare(String(b[0])))]
+  ok('a Remove is still a Remove after the tab is sorted by record_id, which can put it above the record it removes', resolveAlternates(records(), [E(1, 'tackle', 10000)], 'M1').byEventSeq.size === 0)
+
+  // two writers on the same model at the same instant: the second draws the same number; the read-back says so
+  S = makeSheet({ [TAB_MODEL_ALTERNATES]: [ALTERNATE_COLUMNS.slice()] })
+  S.beforeAppend = () => { const row = ALTERNATE_COLUMNS.map(c => ({ record_id: 'alt_other_writer', model_session_id: 'M1', event_seq: '1', kind: 'alternate', anchor_event_code: 'tackle', anchor_video_time_ms: '10000', alt_answer_json: J({ event_code: 'foul', team: 'home', attrs: {} }), alt_added_by: 'x@hudl.com', alt_added_at_iso: '2026-12-01T00:00:00Z', schema_version: '1', row_seq: '1' })[c] ?? ''); S.tabs[TAB_MODEL_ALTERNATES].push(row) }
+  const mine = await appendAlternateRecord(mk('M1', 1))
+  ok('a COLLISION (another writer drew row_seq 1 between my read and my append) is detected on read-back and reported', mine.rowSeq === 1 && mine.collided === true, J(mine))
+  const settled = resolveAlternates(records(), [E(1, 'tackle', 10000)], 'M1')
+  const swapped = resolveAlternates(records().reverse(), [E(1, 'tackle', 10000)], 'M1')
+  ok('...and the order is settled by record_id, identically whichever row is first: the same winner on every machine', settled.byEventSeq.size === 1 && J([...settled.byEventSeq]) === J([...swapped.byEventSeq]), J([...settled.byEventSeq.values()].map(v => v.event_code)))
+  ok('the page sentence says so when it happens, and not otherwise', /same moment/.test(recordedNote('alternate', { collided: true })) && !/same moment/.test(recordedNote('alternate', { collided: false })) && /Removed/.test(recordedNote('retire', {})) && /Recorded/.test(recordedNote('optional', null)))
+  ok('nextRowSeq: only THAT model counts; a hand-edited cell (text, 0, negative, 1.5) is ignored; an empty or headerless tab gives 1', nextRowSeq([ALTERNATE_COLUMNS, ALTERNATE_COLUMNS.map(c => ({ model_session_id: 'M', row_seq: '4' })[c] ?? ''), ALTERNATE_COLUMNS.map(c => ({ model_session_id: 'M', row_seq: 'x' })[c] ?? ''), ALTERNATE_COLUMNS.map(c => ({ model_session_id: 'M', row_seq: '1.5' })[c] ?? ''), ALTERNATE_COLUMNS.map(c => ({ model_session_id: 'Z', row_seq: '99' })[c] ?? '')], 'M') === 5 && nextRowSeq([], 'M') === 1 && nextRowSeq([['a', 'b']], 'M') === 1)
+}
+
+console.log('\nthe impact estimate: its new record is the newest, it yields to the page, and it can be stopped')
+{
+  const MS = { session_id: 'M1', match_id: '1', half: '1H', is_model: '1', scope_event_ids: '' }, mEv = [{ ...E(1, 'tackle', 10000) }]
+  const col = id => ({ session: { session_id: id, match_id: '1', half: '1H' }, events: [E(1, 'interception', 10100)] })
+  const alt1 = { ...buildAlternateRecord({ modelSessionId: 'M1', primary: mEv[0], collectorEvent: E(4, 'interception', 10100), addedBy: 'me@hudl.com' }), row_seq: '7' }
+  const rt = buildRetireRecord({ modelSessionId: 'M1', eventSeq: '1', anchorEventCode: 'tackle', anchorVideoTimeMs: '10000', addedBy: 'me@hudl.com' })
+  const r = await computeImpact({ modelSess: MS, modelEvents: mEv, records: [alt1], newRecord: rt, collectors: [col('A'), col('B')] })
+  ok('a retire is judged as the NEWEST record (row_seq 8 above the existing 7), so it does remove the alternate: both collectors change', r.changed === 2 && r.cancelled === false, J(r))
+  const stopAfter = (n) => { let k = 0; return () => ++k > n }
+  const many = Array.from({ length: 40 }, (_, i) => col('C' + i))
+  const c = await computeImpact({ modelSess: MS, modelEvents: mEv, records: [alt1], newRecord: rt, collectors: many, shouldStop: stopAfter(5) })
+  ok('it STOPS when asked (the dialog was closed or Record pressed): 5 of 40 checked, flagged cancelled', c.cancelled === true && c.changed === 5 && c.total === 40, J(c))
+  let t = 0, yields = 0; const realPerf = globalThis.performance, realST = globalThis.setTimeout
+  Object.defineProperty(globalThis, 'performance', { value: { now: () => (t += 30) }, configurable: true })
+  globalThis.setTimeout = (fn, ms) => { yields++; return realST(fn, ms) }
+  const slow = await computeImpact({ modelSess: MS, modelEvents: mEv, records: [alt1], newRecord: rt, collectors: many })
+  Object.defineProperty(globalThis, 'performance', { value: realPerf, configurable: true }); globalThis.setTimeout = realST
+  ok('on a SLOW computer (every step takes 30 ms) it hands control back to the page after every collector: 40 yields, same answer', yields >= 40 && slow.changed === 40, J({ yields, changed: slow.changed }))
+  let y2 = 0; globalThis.setTimeout = (fn, ms) => { y2++; return realST(fn, ms) }
+  await computeImpact({ modelSess: MS, modelEvents: mEv, records: [alt1], newRecord: rt, collectors: many })
+  globalThis.setTimeout = realST
+  ok('on a FAST computer it does not yield pointlessly (the whole half is a few ms): at most a few yields', y2 <= 3, 'yields ' + y2)
+}
+
 console.log('\nthe scores and detail tabs')
 {
   // an OLD sheet: the headers as they were (without the new columns)
@@ -111,7 +165,7 @@ console.log('\nthe scores and detail tabs')
   const MS = { session_id: 'M1', match_id: '1', half: '1H', is_model: '1', scope_event_ids: '' }, CS = { session_id: 'C1', match_id: '1', half: '1H', collector_hr_code: 'A-1' }
   const mEv = [{ ...E(1, 'tackle', 10000) }, { ...E(2, 'pass', 15000) }], cEv = [E(1, 'interception', 10100), E(2, 'pass', 15000)]
   const rec = mkRec()
-  const result = compare(MS, mEv, CS, cEv, { modelSessionId: 'M1', runId: 'run_1', alternateRecords: [Object.fromEntries(ALTERNATE_COLUMNS.map(c => [c, rec[c]]))] })
+  const result = compare(MS, mEv, CS, cEv, { modelSessionId: 'M1', runId: 'run_1', alternateRecords: [{ ...Object.fromEntries(ALTERNATE_COLUMNS.map(c => [c, rec[c]])), row_seq: '1' }] })
   let S = makeSheet({ scores: [oldScores.slice()], comparison_detail: [oldDetail.slice()] })
   await writeComparisonResults(MS, CS, result, 'run_1')
   ok('writing to an OLD sheet widens BOTH headers (45 and 24) and nothing else in row 1 moves', S.tabs.scores[0].length === 45 && J(S.tabs.scores[0]) === J(SCORES_COLUMNS) && S.tabs.comparison_detail[0].length === 24 && J(S.tabs.comparison_detail[0]) === J(DETAIL_COLUMNS))
@@ -153,7 +207,7 @@ console.log('\nhow many collectors a record would change (the number the confirm
   const optRec = buildOptionalRecord({ modelSessionId: 'M1', collectorEvent: E(3, 'foul', 30000, 'away'), collectorSessionId: 'C4', addedBy: 'me@hudl.com' })
   r = await imp([], optRec)
   ok('ADDING an optional foul: only the collector who tagged that foul changes', r.changed === 1 && r.scoreChanged === 1 && r.total === 4, J(r))
-  const rec1 = Object.fromEntries(ALTERNATE_COLUMNS.map(c => [c, alt[c]]))
+  const rec1 = { ...Object.fromEntries(ALTERNATE_COLUMNS.map(c => [c, alt[c]])), row_seq: '1' }
   const retire = buildRetireRecord({ modelSessionId: 'M1', eventSeq: '1', anchorEventCode: 'tackle', anchorVideoTimeMs: '10000', addedBy: 'me@hudl.com', now: '2099-01-01T00:00:00Z' })
   r = await imp([rec1], retire)
   ok('RETIRING it: the same collector changes back (the estimate knows the records already in force)', r.changed === 1 && r.scoreChanged === 1, J(r))

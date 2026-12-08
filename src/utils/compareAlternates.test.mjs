@@ -12,7 +12,7 @@ const run = (m, c, recs, ms = MS) => compare(ms, m, CS, c, { modelSessionId: ms.
 // a record exactly as the tab holds it
 const REC = (o = {}) => ({ record_id: 'alt_1', model_session_id: 'M1', event_seq: '1', kind: 'alternate', anchor_event_code: 'tackle', anchor_video_time_ms: '10000',
   alt_answer_json: JSON.stringify({ event_code: 'interception', team: 'home', attrs: {} }), is_optional: '', from_collector_session_id: '', alt_added_by: 'a@hudl.com',
-  alt_added_at_iso: '2026-12-01T10:00:00Z', schema_version: '1', ...o })
+  alt_added_at_iso: '2026-12-01T10:00:00Z', schema_version: '1', row_seq: '1', ...o })
 const OPT = (o = {}) => REC({ event_seq: 'opt_aaaaaaaa', kind: 'optional', anchor_event_code: 'foul', anchor_video_time_ms: '20000', is_optional: '1', from_collector_session_id: 'C9',
   alt_answer_json: JSON.stringify({ event_code: 'foul', team: 'away', attrs: {}, video_time_ms: 20000 }), ...o })
 const row = (r, code) => r.detailRows.find(x => x.model_event_code === code || x.collector_event_code === code)
@@ -170,17 +170,28 @@ console.log('\norphans and bad records are ignored, and reported')
   const bad = run(m, c, [REC({ alt_answer_json: '{not json' })])
   ok('unreadable JSON: ignored and reported, never a crash', row(bad, 'tackle').verdict === 'wrong_event' && /not valid JSON/.test(bad.alternateWarnings[0]?.reason || ''))
   ok('an ignored alternate does not change the fingerprint (it is as if it were not there)', moved.variantsFingerprint === '' && bad.variantsFingerprint === '')
-  const retired = run(m, c, [REC(), REC({ record_id: 'alt_2', kind: 'retire', alt_added_at_iso: '2026-12-02T10:00:00Z', alt_answer_json: '' })])
+  const retired = run(m, c, [REC(), REC({ record_id: 'alt_2', kind: 'retire', row_seq: '2', alt_added_at_iso: '2026-12-02T10:00:00Z', alt_answer_json: '' })])
   ok('a newer retire record removes it', row(retired, 'tackle').verdict === 'wrong_event' && retired.variantsFingerprint === '' && retired.alternateWarnings.length === 0)
-  const newer = run(m, c, [REC(), REC({ record_id: 'alt_3', alt_added_at_iso: '2026-12-03T10:00:00Z', alt_answer_json: JSON.stringify({ event_code: 'clearance', team: 'home', attrs: {} }) })])
-  ok('the LAST ROW wins: the alternate is now "clearance", so the interception is a wrong_event again', row(newer, 'tackle').verdict === 'wrong_event' && newer.alternateCount === 1)
+  const newer = run(m, c, [REC(), REC({ record_id: 'alt_3', row_seq: '2', alt_added_at_iso: '2026-12-03T10:00:00Z', alt_answer_json: JSON.stringify({ event_code: 'clearance', team: 'home', attrs: {} }) })])
+  ok('the HIGHEST row_seq wins: the alternate is now "clearance", so the interception is a wrong_event again', row(newer, 'tackle').verdict === 'wrong_event' && newer.alternateCount === 1)
 }
 
-console.log('\nthe order is the ROW order, not the clock')
+console.log('\nthe order is the row_seq: not the row position, not the clock')
 {
   const m = [E(1, 'tackle', 10000)], c = [E(1, 'interception', 10100)]
-  const behind = run(m, c, [REC(), REC({ record_id: 'alt_9', kind: 'retire', alt_added_at_iso: '2019-01-01T00:00:00Z', alt_answer_json: '' })])
-  ok('a Remove appended after the alternate removes it even though its (wrong-clock) timestamp is years older', row(behind, 'tackle').verdict === 'wrong_event' && behind.variantsFingerprint === '' && behind.alternateCount === 0, J([row(behind, 'tackle').verdict, behind.alternateCount]))
+  const RT = REC({ record_id: 'alt_9', kind: 'retire', row_seq: '2', alt_added_at_iso: '2019-01-01T00:00:00Z', alt_answer_json: '' })
+  const behind = run(m, c, [REC(), RT])
+  ok('a Remove with a higher row_seq removes the alternate even though its (wrong-clock) timestamp is years older', row(behind, 'tackle').verdict === 'wrong_event' && behind.variantsFingerprint === '' && behind.alternateCount === 0, J([row(behind, 'tackle').verdict, behind.alternateCount]))
+  const sorted = run(m, c, [RT, REC()])
+  ok('THE SORTED TAB: the retire row ABOVE the record it removes: the same result through the whole engine (verdict, score, fingerprint, count)', J(sorted) === J(behind) && row(sorted, 'tackle').verdict === 'wrong_event', row(sorted, 'tackle').verdict)
+  const recs = [REC(), REC({ record_id: 'a2', kind: 'retire', row_seq: '2', alt_answer_json: '' }), REC({ record_id: 'a3', row_seq: '3', alt_answer_json: JSON.stringify({ event_code: 'clearance', team: 'home', attrs: {} }) }), OPT({ row_seq: '1' }), OPT({ record_id: 'alt_o2', event_seq: 'opt_bbbbbbbb', row_seq: '1', anchor_video_time_ms: '25000', alt_answer_json: JSON.stringify({ event_code: 'pass', team: 'home', attrs: {}, video_time_ms: 25000 }) })]
+  const cc = [E(1, 'clearance', 10100), E(2, 'foul', 20100, 'away'), E(3, 'pass', 25100)]
+  const base = J(run(m, cc, recs)); let diff = 0
+  const perms = a => (a.length <= 1 ? [a] : a.flatMap((x, i) => perms([...a.slice(0, i), ...a.slice(i + 1)]).map(p => [x, ...p])))
+  perms(recs).forEach(p => { if (J(run(m, cc, p)) !== base) diff++ })
+  ok(`all ${perms(recs).length} orders of 5 records give a BYTE-IDENTICAL engine result (optional matches, warnings, fingerprint, every row)`, diff === 0 && run(m, cc, recs).alternateCount === 1 && run(m, cc, recs).optionalEventCount === 2, diff + ' orders differ')
+  const noSeq = run(m, c, [REC({ row_seq: '' })])
+  ok('a record with no row_seq is not used by the engine either: reported, and the result is as if it did not exist', row(noSeq, 'tackle').verdict === 'wrong_event' && noSeq.alternateWarnings.length === 1 && /row_seq/.test(noSeq.alternateWarnings[0].reason))
 }
 
 console.log('\nthe fingerprint')

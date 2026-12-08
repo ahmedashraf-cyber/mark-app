@@ -6,6 +6,11 @@
  * This edit is SHEET-ONLY. Model answers are read from the Sheet, so an alternate takes effect there; Firestore is NOT updated (the
  * known Firestore/Sheet difference for model answers is untouched, and the page says so before anything is written).
  *
+ * ORDER. Which record is newest is decided by row_seq, a number this module assigns (1 + the highest row_seq of that model's records in the tab,
+ * read just before appending) and then verifies on read-back. It lives in the row, so sorting the tab changes nothing. If two writers on the
+ * same model draw the same number in the same instant, the read-back sees it and the caller is told (`collided`); record_id breaks the tie
+ * identically everywhere, and the page shows the settled result from a fresh read.
+ *
  * APPEND-ONLY. A record is added, never edited or deleted, so:
  *   - nothing already in the tab can be overwritten, and no row number is ever "found and updated" (rows do not shift under us);
  *   - two people adding at the same moment both land; the newest wins when the tab is read;
@@ -74,23 +79,43 @@ function validate(rec) {
   if (!/@hudl\.com$/i.test(norm(rec.alt_added_by))) throw new Error('Alternates can only be recorded by a signed-in @hudl.com account.')
 }
 
+/** The next row_seq for a model: 1 + the highest valid row_seq among THAT model's rows (a per-model counter: other models never interfere). */
+export function nextRowSeq(rows, modelSessionId) {
+  const head = (rows[0] || []).map(norm), iM = head.indexOf('model_session_id'), iS = head.indexOf('row_seq')
+  if (iM < 0 || iS < 0) return 1
+  let max = 0
+  rows.slice(1).forEach(r => { if (norm(r[iM]) === norm(modelSessionId)) { const n = Number(norm(r[iS])); if (Number.isInteger(n) && n > max) max = n } })
+  return max + 1
+}
+
+/** The sentence the page shows after a record or a removal: what happened, and (rarely) that someone else wrote to the same model at the same instant. */
+export function recordedNote(kind, out) {
+  const base = kind === 'retire' ? 'Removed. This run was recomputed without it.'
+    : 'Recorded. This run was recomputed with it. Nothing has been written to the results: press "Write Results to Sheet" to record this score.'
+  return out && out.collided ? `${base} Another change to this model was recorded at the same moment: the result shown is what the tab decides, so check that it is what you intended.` : base
+}
+
 /**
- * Append ONE record and confirm it. Resolves { recordId, created } where created says the tab was made by this call.
+ * Append ONE record and confirm it. Resolves { recordId, rowSeq, created, collided }: created = the tab was made by this call; collided = another
+ * record of the same model drew the same row_seq in the same instant (nothing is lost: record_id settles the order, and the caller says so).
  * Throws with a plain message on any failure; a throw before the append means nothing was written, a throw after it names the record_id.
  */
 export async function appendAlternateRecord(rec) {
   validate(rec)
   const created = await ensureTab()
   await ensureHeader()
-  const row = recordToRow(rec)
+  const before = (await call(valuesUrl(`${TAB_MODEL_ALTERNATES}!A:ZZ`))).values || []
+  const rowSeq = nextRowSeq(before, rec.model_session_id)
+  const row = recordToRow({ ...rec, row_seq: String(rowSeq) })               // the writer owns row_seq: whatever the caller put there is replaced
   await appendRow(row)
   const rows = (await call(valuesUrl(`${TAB_MODEL_ALTERNATES}!A:ZZ`))).values || []
-  const iId = ALTERNATE_COLUMNS.indexOf('record_id')
+  const iId = ALTERNATE_COLUMNS.indexOf('record_id'), iM = ALTERNATE_COLUMNS.indexOf('model_session_id'), iS = ALTERNATE_COLUMNS.indexOf('row_seq')
   const back = rows.find(r => norm(r[iId]) === norm(rec.record_id))
   if (!back || ALTERNATE_COLUMNS.some((_, i) => norm(back[i]) !== norm(row[i]))) {
     throw new Error(`The record ${rec.record_id} was sent but could not be confirmed in ${TAB_MODEL_ALTERNATES}. Reload the comparison before trying again.`)
   }
-  return { recordId: rec.record_id, created }
+  const collided = rows.some(r => norm(r[iId]) !== norm(rec.record_id) && norm(r[iM]) === norm(rec.model_session_id) && norm(r[iS]) === String(rowSeq))
+  return { recordId: rec.record_id, rowSeq, created, collided }
 }
 
 /**
@@ -100,19 +125,26 @@ export async function appendAlternateRecord(rec) {
  *   collectors: [{ session, events }] for every collector of the model's match and half.
  * A collector the engine cannot compare is counted in `failed`, never hidden and never fatal.
  */
-export async function computeImpact({ modelSess, modelEvents, records, newRecord, collectors }) {
+export async function computeImpact({ modelSess, modelEvents, records, newRecord, collectors, shouldStop }) {
   const run = (c, recs) => compare({ ...modelSess, session_id: modelSess.session_id }, modelEvents, { ...c.session, session_id: c.session.session_id }, c.events,
     { modelSessionId: modelSess.session_id, runId: 'impact', alternateRecords: recs })
   const sig = r => JSON.stringify([r.score, r.verdictCounts, r.detailRows.map(d => [d.model_event_seq, d.collector_event_seq, d.verdict, d.error_weight, d.matched_variant]), r.optionalMatches.map(o => o.event_seq)])
-  const before = Array.isArray(records) ? records : [], after = [...before, newRecord]
+  const before = Array.isArray(records) ? records : []
+  // the new record would be the NEWEST for this model, exactly as the writer will make it
+  const top = before.reduce((m, r) => { const n = Number(String(r?.row_seq ?? '').trim()); return Number.isInteger(n) && n > m ? n : m }, 0)
+  const after = [...before, { ...newRecord, row_seq: String(top + 1) }]
   const list = Array.isArray(collectors) ? collectors : []
-  const out = { total: list.length, changed: 0, scoreChanged: 0, failed: 0 }
+  const out = { total: list.length, changed: 0, scoreChanged: 0, failed: 0, cancelled: false }
+  const now = () => (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now())
+  let sliceStart = now()
   for (let i = 0; i < list.length; i++) {
+    if (typeof shouldStop === 'function' && shouldStop()) { out.cancelled = true; break }
     try {
       const a = run(list[i], before), b = run(list[i], after)
       if (sig(a) !== sig(b)) { out.changed++; if (a.score !== b.score) out.scoreChanged++ }
     } catch { out.failed++ }
-    if (i % 8 === 7) await new Promise(r => setTimeout(r, 0))     // let the page breathe on a large half
+    // Give the page back to the browser every ~25 ms of work, whatever the speed of the computer: the dialog never freezes on a big half.
+    if (now() - sliceStart > 25) { await new Promise(r => setTimeout(r, 0)); sliceStart = now() }
   }
   return out
 }

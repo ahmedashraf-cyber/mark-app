@@ -11,8 +11,10 @@
  *              total_model_events, not in any module denominator, not as missing when absent.
  *   retire     removes the newest alternate/optional record for the same (model_session_id, event_seq).
  *
- * The tab is APPEND-ONLY. A record is never edited; the newest one for (model_session_id, event_seq) wins, and "newest" is the LAST ROW
- * (never the timestamp: that is the author's own clock). That is why two people adding at the same moment cannot overwrite each other: both rows exist, one wins, the other is history.
+ * The tab is APPEND-ONLY. A record is never edited; the newest one for (model_session_id, event_seq) wins. "Newest" is decided by row_seq, a
+ * whole number the writer assigns and keeps IN the row, so it survives sorting, filtering or moving rows. Neither the row's position in the
+ * tab nor its timestamp (the author's own clock) decides anything. Equal row_seq (two writers at the same instant) is broken by record_id,
+ * which is the same on every machine. A record with no valid row_seq is ignored and reported, never guessed. That is why two people adding at the same moment cannot overwrite each other: both rows exist, one wins, the other is history.
  *
  * ORPHANS. The model editor can renumber or change a model's events. An alternate whose anchor (code and time at that event_seq) no
  * longer matches the model is IGNORED and reported, never attached to whatever event now has that number.
@@ -90,11 +92,14 @@ export function resolveAlternates(records, modelEvents, modelSessionId) {
   out.recordCount = mine.length
   if (!mine.length) return out
 
-  // The NEWEST record per event_seq is the LAST ROW of the tab. The tab is append-only, so row order IS the order things happened, and it needs
-  // no clock. alt_added_at_iso comes from the author's own computer: a PC whose clock runs behind would make its Remove look older than the
-  // record it removes. The timestamp is for people reading the tab; it never decides anything. (So: do not sort this tab.)
+  // The NEWEST record per event_seq is the one with the highest row_seq (ties: the greater record_id). Not the last row (a sort would move it),
+  // and not the timestamp (the author's own clock). Both inputs are in the row itself, so ANY order of the same rows gives the same answer.
+  const seqOf = r => { const t = norm(r.row_seq), n = Number(t); return t !== '' && Number.isInteger(n) && n >= 1 ? n : 0 }
+  const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0)                      // plain code-point order: identical on every machine and locale
+  const withSeq = mine.filter(({ r }) => seqOf(r) > 0).map(({ r }) => r).sort((a, b) => seqOf(a) - seqOf(b) || cmp(norm(a.record_id), norm(b.record_id)))
+  const noSeq = mine.filter(({ r }) => seqOf(r) === 0).map(({ r }) => r).sort((a, b) => cmp(norm(a.record_id), norm(b.record_id)))
   const newest = new Map()
-  mine.forEach(({ r }) => newest.set(norm(r.event_seq), r))
+  withSeq.forEach(r => newest.set(norm(r.event_seq), r))
 
   const bySeq = new Map()
   ;(Array.isArray(modelEvents) ? modelEvents : []).forEach(e => { const k = norm(e?.event_seq); if (k && !bySeq.has(k)) bySeq.set(k, e) })
@@ -104,6 +109,7 @@ export function resolveAlternates(records, modelEvents, modelSessionId) {
     recorded_event_code: norm(r.anchor_event_code), recorded_video_time_ms: norm(r.anchor_video_time_ms),
   })
 
+  noSeq.forEach(r => warn(r, 'row_seq is missing or is not a whole number of 1 or more, so its place in the order is unknown'))
   const parts = []
   for (const [seq, r] of newest) {
     const kind = norm(r.kind).toLowerCase()
