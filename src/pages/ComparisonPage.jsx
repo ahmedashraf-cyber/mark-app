@@ -28,6 +28,8 @@ import { CURRENT_VERSION } from '../hooks/useUpdateCheck'
 import { msToReadable } from '../utils/fieldSheetSync'
 import { ALGORITHM_VERSION } from '../config/comparisonConfig'
 import { isValidPreset, MSG as COMPARE_MSG } from '../utils/halvesCompare'
+import { appendAlternateRecord, computeImpact, recordedNote } from '../utils/modelAlternates'
+import { canEditAlternates, buildAlternateRecord, buildOptionalRecord, buildRetireRecord } from '../utils/modelAlternatesCore'
 
 const SHEETS_BASE = `https://sheets.googleapis.com/v4/spreadsheets/${FIELD_SHEET_ID}`
 
@@ -87,9 +89,17 @@ const selStyle = {
  * the same as for any run. Without a preset this page is exactly what it was.
  */
 export default function ComparisonPage({ onBack, preset = null }) {
-  const { profile } = useAuth()
+  const { profile, caps } = useAuth()
   const presetOk = isValidPreset(preset)
   const autoRan = useRef(false)
+  // Alternate answers. Adding one needs the model-answer permission AND a signed-in @hudl.com address (everyone else sees the results, not the buttons).
+  const canEditAlt = canEditAlternates(caps, profile)
+  const [altState,  setAltState]  = useState({ status: 'idle', error: '' })   // the last read of model_alternates: none | ok | error
+  const loadedRef = useRef(null)          // sessions, events and source of the LAST run: a re-run after recording needs no reload and no video dialog
+  const [altDialog, setAltDialog] = useState(null)
+  const [altBusy,   setAltBusy]   = useState(false)
+  const [altNote,   setAltNote]   = useState('')
+  const impactToken = useRef(0)           // the "how many collectors" figure is worked out in the background; closing the dialog or pressing Record cancels it
 
   const [matchId,      setMatchId]      = useState('')
   const [half,         setHalf]         = useState('')
@@ -427,6 +437,11 @@ export default function ComparisonPage({ onBack, preset = null }) {
       const cEvents = await src.loadEvents(cSess.session_id)
       console.log('[COMPARE] collector', cSess.session_id, '→', cEvents.length, 'events')
 
+      // Alternate answers recorded for THIS model. An unreadable tab never blocks the run, but it blocks Write (see handleWriteToSheet).
+      setLoadingMsg('Reading alternate answers…')
+      const alts = await src.getAlternates(mSess.session_id)
+      setAltState({ status: alts.status, error: alts.error || '' }); setAltNote(''); setAltDialog(null)
+
       // 4. Run comparison
       setLoadingMsg('Running comparison…')
       const runId = `run_${Date.now()}_${Math.random().toString(36).slice(2,6)}`
@@ -436,10 +451,11 @@ export default function ComparisonPage({ onBack, preset = null }) {
         mEvents,
         { ...cSess, session_id: cSess.session_id },
         cEvents,
-        { modelSessionId: mSess.session_id, runId }
+        { modelSessionId: mSess.session_id, runId, alternateRecords: alts.status === 'ok' ? alts.records : [] }
       )
       console.log('[COMPARE] result:', compResult.score, compResult.verdictCounts)
       setResult({ ...compResult, runId })
+      loadedRef.current = { src, mSess, cSess, mEvents, cEvents, altRecords: alts.status === 'ok' ? alts.records : [] }
 
       // The pop-out needs videoMatchStatus, which only exists after compare(),
       // so it opens here rather than at file-pick time.
@@ -458,6 +474,10 @@ export default function ComparisonPage({ onBack, preset = null }) {
 
   async function handleWriteToSheet() {
     if (!result || !modelSess || !collSess) return
+    if (altState.status === 'error') {
+      setError('Alternate answers could not be read, so this score may be missing them and nothing was written: ' + altState.error)
+      return
+    }
     setLoading(true); setLoadingMsg('Writing to Sheet…')
     try {
       const mSessNorm = { ...modelSess,
@@ -478,7 +498,7 @@ export default function ComparisonPage({ onBack, preset = null }) {
       // and reports it.
       let prior
       try {
-        prior = await findExistingRun(mSessNorm.session_id, cSessNorm.session_id)
+        prior = await findExistingRun(mSessNorm.session_id, cSessNorm.session_id, result.variantsFingerprint || '')
       } catch (checkErr) {
         console.error('[COMPARE] duplicate check failed', checkErr)
         setError('Could not check for an existing run, so nothing was written: '
@@ -500,6 +520,84 @@ export default function ComparisonPage({ onBack, preset = null }) {
       console.error('[COMPARE WRITE CRASH]', e, e?.stack)
       setError(e.message || String(e))
     } finally { setLoading(false); setLoadingMsg('') }
+  }
+
+  // ── Alternate answers: record, retire, re-run ─────────────────────────────────────────────────────────────────────────
+  // Re-run the SAME two sessions with the alternates as they are NOW (a fresh read of the tab). In memory only: nothing reaches the results tabs.
+  async function recompute(note) {
+    const L = loadedRef.current; if (!L) return
+    const alts = await L.src.getAlternates(L.mSess.session_id, { fresh: true })
+    setAltState({ status: alts.status, error: alts.error || '' })
+    L.altRecords = alts.status === 'ok' ? alts.records : []
+    const runId = `run_${Date.now()}_${Math.random().toString(36).slice(2,6)}`
+    const r = compare({ ...L.mSess, session_id: L.mSess.session_id }, L.mEvents, { ...L.cSess, session_id: L.cSess.session_id }, L.cEvents,
+      { modelSessionId: L.mSess.session_id, runId, alternateRecords: alts.status === 'ok' ? alts.records : [] })
+    setResult({ ...r, runId }); setWritten(false); setExistingRun(null); setAltNote(note || '')
+  }
+  const eventBySeq = (list, seq) => list.find(e => String(e.event_seq ?? '').trim() === String(seq ?? '').trim()) || null
+  const evText = e => `${e.event_code} · ${e.team || 'no team'} · ${msToReadable(e.video_time_ms)}`
+  // Open the confirmation for ONE action; the record is built here so the dialog shows exactly what would be written.
+  function askAlt(kind, row, optional, warning) {
+    const L = loadedRef.current; if (!L || !profile?.email) return
+    try {
+      let record, lines = [], title
+      if (kind === 'alternate') {
+        const primary = eventBySeq(L.mEvents, row.model_event_seq), coll = eventBySeq(L.cEvents, row.collector_event_seq)
+        if (!primary || !coll) throw new Error('That event is not in the loaded sessions any more. Run the comparison again.')
+        record = buildAlternateRecord({ modelSessionId: L.mSess.session_id, primary, collectorEvent: coll, addedBy: profile.email })
+        title = row.has_alternate ? 'Replace the alternate answer' : 'Accept as alternate answer'
+        lines = [`Model event (the primary, kept): ${evText(primary)}`, `Collector's event (becomes the alternate): ${evText(coll)}`,
+          'From now on a collector who tags EITHER one at this moment is scored against the better of the two.',
+          ...(row.has_alternate ? [`This REPLACES the current alternate (${row.alt_event_code}).`] : [])]
+      } else if (kind === 'optional') {
+        const coll = eventBySeq(L.cEvents, row.collector_event_seq)
+        if (!coll) throw new Error('That event is not in the loaded sessions any more. Run the comparison again.')
+        record = buildOptionalRecord({ modelSessionId: L.mSess.session_id, collectorEvent: coll, collectorSessionId: L.cSess.session_id, addedBy: profile.email })
+        title = 'Accept as optional event'
+        lines = [`Collector's event: ${evText(coll)}`, 'It becomes an OPTIONAL event of the model: a collector who tags it is not penalised, and one who does not is not marked missing. It counts in no denominator.']
+      } else if (warning) {
+        // an ignored record (orphaned or invalid): it changes no score, but it stays in the warnings until it is retired
+        record = buildRetireRecord({ modelSessionId: L.mSess.session_id, eventSeq: warning.event_seq, anchorEventCode: warning.recorded_event_code,
+          anchorVideoTimeMs: warning.recorded_video_time_ms, addedBy: profile.email })
+        title = 'Remove this ignored record'
+        lines = [`event_seq ${warning.event_seq}: recorded ${warning.recorded_event_code || '—'} at ${warning.recorded_video_time_ms || '—'} ms. ${warning.reason}.`,
+          'It is not used in any score now: removing it only clears this warning. Earlier records stay in the tab as history.']
+      } else {
+        const primary = optional ? null : eventBySeq(L.mEvents, row.model_event_seq)
+        record = buildRetireRecord({ modelSessionId: L.mSess.session_id, eventSeq: optional ? optional.event_seq : row.model_event_seq,
+          anchorEventCode: optional ? optional.event_code : primary?.event_code, anchorVideoTimeMs: optional ? optional.video_time_ms : primary?.video_time_ms, addedBy: profile.email })
+        title = optional ? 'Remove this optional event' : 'Remove the alternate answer'
+        lines = [optional ? `Optional event: ${optional.event_code} · ${msToReadable(optional.video_time_ms)}` : `Alternate of ${row.model_event_code}: ${row.alt_event_code}`, 'Earlier records stay in the tab as history.']
+      }
+      setAltDialog({ kind, title, lines, record, error: '', impact: { status: 'computing' } })
+      estimateImpact(record)
+    } catch (e) { setAltNote(e.message || String(e)) }
+  }
+  // How many collectors of this half would get a different result if this one record were in force and they were compared again.
+  async function estimateImpact(record) {
+    const L = loadedRef.current, my = ++impactToken.current, stopped = () => impactToken.current !== my
+    const put = impact => { if (!stopped()) setAltDialog(d => (d && d.record === record ? { ...d, impact } : d)) }
+    try {
+      const sessions = await L.src.collectorSessionsOf(L.mSess), collectors = []
+      for (let i = 0; i < sessions.length; i++) {
+        if (stopped()) return
+        collectors.push({ session: sessions[i], events: await L.src.loadEvents(sessions[i].session_id) })
+        if (i % 6 === 5) await new Promise(r => setTimeout(r, 0))     // gathering the events of a big half must not freeze the dialog either
+      }
+      const out = await computeImpact({ modelSess: L.mSess, modelEvents: L.mEvents, records: L.altRecords, newRecord: record, collectors, shouldStop: stopped })
+      if (!out.cancelled) put({ status: 'ok', ...out })
+    } catch (e) { put({ status: 'error', error: e?.message || String(e) }) }
+  }
+  async function confirmAlt() {
+    const d = altDialog; if (!d) return
+    impactToken.current++                                    // Record never waits for the figure: stop calculating it
+    setAltBusy(true)
+    try {
+      const out = await appendAlternateRecord(d.record)
+      setAltDialog(null)
+      await recompute(recordedNote(d.kind, out))
+    } catch (e) { setAltDialog(x => ({ ...x, error: e.message || String(e) })) }
+    finally { setAltBusy(false) }
   }
 
   const vc = shown?.verdictCounts || {}
@@ -524,6 +622,31 @@ export default function ComparisonPage({ onBack, preset = null }) {
         </div>
         <div style={{ flex:1 }}/>
       </div>
+
+      {altDialog && (
+        <div data-testid="alt-dialog" style={{ position:'fixed', inset:0, zIndex:60, background:'rgba(0,0,0,0.55)', display:'flex', alignItems:'center', justifyContent:'center' }}>
+          <div className="card" style={{ width:480, maxWidth:'92vw', padding:20 }}>
+            <div style={{ fontSize:14, fontWeight:700, marginBottom:8 }}>{altDialog.title}</div>
+            {altDialog.lines.map((l, i) => <div key={i} style={{ fontSize:11, color:'var(--t-2)', lineHeight:1.5, marginBottom:4 }}>{l}</div>)}
+            {altDialog.impact && (
+              <div data-testid="alt-impact" style={{ fontSize:11, lineHeight:1.5, color:'var(--t-1)', margin:'8px 0', padding:'6px 10px', borderRadius:6, background:'rgba(100,210,255,0.07)', border:'1px solid rgba(100,210,255,0.25)' }}>
+                {altDialog.impact.status === 'computing' ? 'Checking how many collectors this affects…'
+                  : altDialog.impact.status === 'error' ? `Could not work out how many collectors this affects (${altDialog.impact.error}). You can still record it.`
+                  : altDialog.impact.changed === 0 ? `No collector's result of this match and half (${altDialog.impact.total} checked) would change.${altDialog.impact.failed ? ` ${altDialog.impact.failed} could not be checked.` : ''}`
+                  : <>If re-compared, <b>{altDialog.impact.changed} of {altDialog.impact.total}</b> collector{altDialog.impact.total === 1 ? '' : 's'} of this match and half would get a different result ({altDialog.impact.scoreChanged} a different score).{altDialog.impact.failed ? ` ${altDialog.impact.failed} could not be checked.` : ''} This is a decision about the MODEL, not about this collector. Stored runs never change; nothing is re-scored until someone compares again.</>}
+              </div>
+            )}
+            <div data-testid="alt-dialog-sheetonly" style={{ fontSize:11, lineHeight:1.5, color:'#FFD60A', margin:'10px 0', padding:'6px 10px', borderRadius:6, background:'rgba(255,214,10,0.08)', border:'1px solid rgba(255,214,10,0.30)' }}>
+              This is recorded in the Sheet only (tab model_alternates). Firestore is not updated. Nothing is written to the comparison results until you press "Write Results to Sheet".
+            </div>
+            {altDialog.error && <div data-testid="alt-dialog-error" style={{ fontSize:11, color:'#FF453A', marginBottom:8, whiteSpace:'pre-wrap' }}>{altDialog.error}</div>}
+            <div style={{ display:'flex', gap:8, justifyContent:'flex-end' }}>
+              <button data-testid="alt-cancel" onClick={() => { impactToken.current++; setAltDialog(null) }} disabled={altBusy} style={{ ...selStyle, cursor:'pointer', fontSize:11, padding:'6px 14px' }}>Cancel</button>
+              <button data-testid="alt-confirm" className="btn-orange" onClick={confirmAlt} disabled={altBusy} style={{ padding:'6px 16px', fontSize:11 }}>{altBusy ? 'Recording…' : 'Record'}</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Content */}
       {/* Video on top at full width, results scrolling independently beneath.
@@ -789,6 +912,35 @@ export default function ComparisonPage({ onBack, preset = null }) {
                   ⚠ {result.scopeWarning}
                 </div>
               )}
+              {altState.status === 'error' && (
+                <div data-testid="alt-error" style={{ marginTop:8, fontSize:11, lineHeight:1.5, color:'#FF453A', padding:'6px 10px', borderRadius:6,
+                  background:'rgba(255,69,58,0.08)', border:'1px solid rgba(255,69,58,0.30)' }}>
+                  ⚠ Alternate answers could not be read: {altState.error} This run does NOT use them, so "Write Results to Sheet" is disabled.
+                </div>
+              )}
+              {(result.alternateCount > 0 || result.optionalEventCount > 0) && (
+                <div data-testid="alt-info" style={{ marginTop:8, fontSize:11, lineHeight:1.5, color:'var(--t-2)', padding:'6px 10px', borderRadius:6,
+                  background:'rgba(100,210,255,0.07)', border:'1px solid rgba(100,210,255,0.25)' }}>
+                  This run uses {result.alternateCount} alternate answer{result.alternateCount === 1 ? '' : 's'} and {result.optionalEventCount} optional event{result.optionalEventCount === 1 ? '' : 's'} recorded for this model
+                  (fingerprint {result.variantsFingerprint}). They live in the Sheet only (tab model_alternates): Firestore is not updated.
+                </div>
+              )}
+              {(result.alternateWarnings || []).length > 0 && (
+                <div data-testid="alt-warnings" style={{ marginTop:8, fontSize:11, lineHeight:1.5, color:'#FFD60A', padding:'6px 10px', borderRadius:6,
+                  background:'rgba(255,214,10,0.08)', border:'1px solid rgba(255,214,10,0.30)' }}>
+                  ⚠ {result.alternateWarnings.length} recorded {result.alternateWarnings.length === 1 ? 'answer was' : 'answers were'} IGNORED (not used in this score):
+                  {result.alternateWarnings.map((w, i) => (
+                    <div key={i} data-testid="alt-warning" style={{ marginLeft:12 }}>
+                      event_seq {w.event_seq}: recorded {w.recorded_event_code || '—'} at {w.recorded_video_time_ms || '—'} ms — {w.reason}
+                      {canEditAlt && !altBusy && altState.status !== 'error' && <button data-testid="act-retire-warning" onClick={() => askAlt('retire', null, null, w)} style={{ ...selStyle, cursor:'pointer', fontSize:9, padding:'1px 6px', marginLeft:8 }}>Remove</button>}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {altNote && (
+                <div data-testid="alt-note" style={{ marginTop:8, fontSize:11, lineHeight:1.5, color:'#30D158', padding:'6px 10px', borderRadius:6,
+                  background:'rgba(48,209,88,0.08)', border:'1px solid rgba(48,209,88,0.28)' }}>{altNote}</div>
+              )}
               {(result.outOfScopeCount || 0) > 0 && (
                 // Not scored, not matched, not written to the sheet: shown here so nothing the collector tagged is hidden.
                 <details data-testid="out-of-scope" style={{ marginTop:8, fontSize:11, color:'var(--t-2)' }}>
@@ -951,6 +1103,7 @@ export default function ComparisonPage({ onBack, preset = null }) {
                   <colgroup>
                     <col style={{ width:26 }}/>{/* seek */}
                     <col style={{ width:92 }}/>{/* verdict */}
+                    <col style={{ width:74 }}/>{/* variant */}
                     <col style={{ width:112 }}/>{/* model event */}
                     <col/>{/* model attrs — flexes */}
                     <col style={{ width:74 }}/>{/* model time */}
@@ -961,13 +1114,14 @@ export default function ComparisonPage({ onBack, preset = null }) {
                     <col style={{ width:44 }}/>{/* delta */}
                     <col style={{ width:64 }}/>{/* team */}
                     <col style={{ width:50 }}/>{/* shape */}
+                    <col style={{ width:118 }}/>{/* alternate actions */}
                   </colgroup>
                   <thead>
                     <tr style={{ borderBottom:'1px solid var(--b-1)' }}>
                       <th/>
-                      {['Verdict','Model event','Model attrs','Model time',
+                      {['Verdict','Variant','Model event','Model attrs','Model time',
                         'Coll event','Coll attrs','Coll time','Mod','Δ','Team',
-                        ...(anyShape ? ['Shape'] : [''])].map((h, hi) => (
+                        ...(anyShape ? ['Shape'] : ['']), ''].map((h, hi) => (
                         <th key={hi} style={{ padding:'4px 6px', textAlign:'left',
                           fontSize:8, fontWeight:700, color:'var(--t-3)', letterSpacing:0.4,
                           textTransform:'uppercase', whiteSpace:'nowrap' }}>{h}</th>
@@ -1029,6 +1183,17 @@ export default function ComparisonPage({ onBack, preset = null }) {
                           })()}
                         </td>
                         <td style={cellStyle}><VerdictBadge verdict={row.verdict}/></td>
+                        <td style={cellStyle} data-testid="variant-cell">
+                          {row.matched_variant === 'alternate' ? (
+                            <span data-testid="variant-alt" style={{ fontSize:8, fontWeight:800, color:'#FF9F0A', border:'1px solid rgba(255,159,10,0.5)', borderRadius:4, padding:'1px 5px' }}
+                              title={`Matched the ALTERNATE answer: ${row.alt_event_code}${row.alt_attrs ? ' · ' + row.alt_attrs : ''}\nThe primary is ${row.model_event_code}\nRecorded by ${row.alt_added_by || '—'} at ${row.alt_added_at_iso || '—'}`}>
+                              ALT · {row.alt_event_code}</span>
+                          ) : row.has_alternate ? (
+                            <span data-testid="variant-has-alt" style={{ fontSize:8, color:'var(--t-3)', border:'1px dashed var(--b-2)', borderRadius:4, padding:'1px 5px' }}
+                              title={`This model event has an alternate answer: ${row.alt_event_code}${row.alt_attrs ? ' · ' + row.alt_attrs : ''}\nRecorded by ${row.alt_added_by || '—'} at ${row.alt_added_at_iso || '—'}`}>
+                              has alt</span>
+                          ) : ''}
+                        </td>
                         <td style={{ ...cellStyle, color:'var(--t-2)' }}
                           title={row.model_event_code || ''}>{row.model_event_code || '—'}</td>
                         <td style={{ ...cellStyle, color:'var(--t-3)',
@@ -1070,10 +1235,23 @@ export default function ComparisonPage({ onBack, preset = null }) {
                           {(row.collector_team ? row.collector_team[0].toUpperCase() : '–')}</td>
                         <td style={{ ...cellStyle, fontFamily:'JetBrains Mono,monospace',
                           color:'#BF5AF2' }}>{row.model_shape || ''}</td>
+                        <td style={{ ...cellStyle, overflow:'visible' }} data-testid="alt-actions">
+                          {canEditAlt && !altBusy && altState.status !== 'error' && (<>
+                            {row.verdict === 'extra_event' && row.collector_event_seq !== '' && (
+                              <button data-testid="act-optional" onClick={() => askAlt('optional', row)} style={{ ...selStyle, cursor:'pointer', fontSize:9, padding:'2px 6px' }}>Accept as optional</button>
+                            )}
+                            {['wrong_event', 'wrong_extra', 'missing_extra', 'wrong_side'].includes(row.verdict) && row.matched_variant !== 'alternate' && row.model_event_seq !== '' && row.collector_event_seq !== '' && (
+                              <button data-testid="act-alternate" onClick={() => askAlt('alternate', row)} style={{ ...selStyle, cursor:'pointer', fontSize:9, padding:'2px 6px' }}>{row.has_alternate ? 'Replace alternate' : 'Accept as alternate'}</button>
+                            )}
+                            {row.has_alternate && (
+                              <button data-testid="act-retire" onClick={() => askAlt('retire', row)} style={{ ...selStyle, cursor:'pointer', fontSize:9, padding:'2px 6px', marginTop:2 }}>Remove alternate</button>
+                            )}
+                          </>)}
+                        </td>
                       </tr>
                     )})}
                     {!shownRows.length && (
-                      <tr><td colSpan={12} style={{ padding:'18px 0', textAlign:'center',
+                      <tr><td colSpan={14} style={{ padding:'18px 0', textAlign:'center',
                         fontSize:11, color:'var(--t-3)' }}>
                         No rows match those filters.
                       </td></tr>
@@ -1083,14 +1261,43 @@ export default function ComparisonPage({ onBack, preset = null }) {
               </div>
             </div>
 
+            {result.optionalEventCount > 0 && (
+              <div className="card" data-testid="optional-section" style={{ padding:16, marginBottom:12 }}>
+                <div style={{ fontSize:13, fontWeight:700 }}>Optional events</div>
+                <div data-testid="optional-subtitle" style={{ fontSize:10, color:'var(--t-3)', margin:'2px 0 10px' }}>
+                  Computed from current alternates, not stored in the saved run.
+                </div>
+                {(result.optionalMatches || []).map(o => (
+                  <div key={o.event_seq} data-testid="optional-matched" style={{ fontSize:11, lineHeight:1.6, display:'flex', gap:8, alignItems:'baseline', flexWrap:'wrap', padding:'3px 0' }}>
+                    <span data-testid="optional-badge" style={{ fontSize:8, fontWeight:800, color:'#64D2FF', border:'1px solid rgba(100,210,255,0.5)', borderRadius:4, padding:'1px 5px' }}>OPTIONAL</span>
+                    <span style={{ fontFamily:'JetBrains Mono,monospace' }}>{o.event_code}</span>
+                    <span style={{ color:'var(--t-3)' }}>
+                      tagged by the collector at {msToReadable(o.collector_video_time_ms)} (Δ {(Number(o.delta_ms) / 1000).toFixed(1)}s) · no penalty ·{' '}
+                      {o.attrs_differed.length ? <span data-testid="optional-diff">differs: {o.attrs_differed.join(', ')}</span> : 'no differences'}
+                    </span>
+                    {canEditAlt && !altBusy && altState.status !== 'error' && <button data-testid="act-retire-optional" onClick={() => askAlt('retire', null, o)} style={{ ...selStyle, cursor:'pointer', fontSize:9, padding:'2px 6px' }}>Remove</button>}
+                  </div>
+                ))}
+                {(result.optionalUnused || []).map(o => (
+                  <div key={o.event_seq} data-testid="optional-unused" style={{ fontSize:11, lineHeight:1.6, display:'flex', gap:8, alignItems:'baseline', flexWrap:'wrap', padding:'3px 0', color:'var(--t-3)' }}>
+                    <span style={{ fontSize:8, fontWeight:800, border:'1px dashed var(--b-2)', borderRadius:4, padding:'1px 5px' }}>OPTIONAL</span>
+                    <span style={{ fontFamily:'JetBrains Mono,monospace' }}>{o.event_code}</span>
+                    <span>at {msToReadable(o.video_time_ms)}: not tagged by this collector (not counted as missing)</span>
+                    {canEditAlt && !altBusy && altState.status !== 'error' && <button data-testid="act-retire-optional" onClick={() => askAlt('retire', null, o)} style={{ ...selStyle, cursor:'pointer', fontSize:9, padding:'2px 6px' }}>Remove</button>}
+                  </div>
+                ))}
+              </div>
+            )}
+
             {/* Write to Sheet */}
             {!written ? (
               <button className="btn-orange" style={{ width:'100%', padding:'12px 0', fontSize:13,
-                  opacity: scopeActive ? 0.45 : 1 }}
+                  opacity: (scopeActive || altState.status === 'error') ? 0.45 : 1 }}
                 // Only the full comparison may be written. The sheet always holds
                 // every event; a scoped score is a view, not a result.
-                disabled={loading || scopeActive}
-                title={scopeActive ? 'Clear filter to write full results.' : ''}
+                disabled={loading || scopeActive || altState.status === 'error'}
+                title={altState.status === 'error' ? 'Alternate answers could not be read, so this score may be missing them: nothing can be written.'
+                  : scopeActive ? 'Clear filter to write full results.' : ''}
                 onClick={handleWriteToSheet}>
                 {loading ? loadingMsg : 'Write Results to Sheet'}
               </button>
