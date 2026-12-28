@@ -165,11 +165,12 @@ export async function setUserStatus(user, newStatus, changedBy) {
 }
 
 /**
- * Append a user. Column E (password) is deliberately left EMPTY: this page does
- * not set passwords, and writing a placeholder would create a working
- * credential. The person signs in only once a password is set deliberately.
+ * Append a user. Column E (the HR-code password) is EMPTY unless the caller passes `password`, which it does only when the admin ticked
+ * "also allow HR-code login" AND the Firebase login was just created with that very password (adminCreateLogin). It is the 5th cell of
+ * the same six-cell row as before, so no column moves. The only caller is AdminPage; every other reader sees the same row shape.
+ * The password goes into this one Sheet write and nowhere else: not into the audit line, not into an error.
  */
-export async function addUser({ name, email, code, role }, changedBy) {
+export async function addUser({ name, email, code, role, password = '' }, changedBy) {
   const existing = await loadUsers()
   if (existing.some(u => normCode(u.code) === normCode(code))) {
     throw new Error(`HR-code ${code} already exists in the roster.`)
@@ -178,9 +179,35 @@ export async function addUser({ name, email, code, role }, changedBy) {
     throw new Error(`${email} already exists in the roster.`)
   }
   await appendRows(PEOPLE_SHEET_ID, ROLE_TAB,
-    [[norm(code), norm(name), norm(role), norm(email), '', 'active']])
+    [[norm(code), norm(name), norm(role), norm(email), typeof password === 'string' ? password : '', 'active']])
   await logRoleChange({ changedBy, code, name, field: 'added',
     oldValue: '', newValue: role })
+}
+
+/**
+ * Set column E (the HR-code password) for ONE existing user. The caller has ALREADY proved with a test sign-in that Firebase accepts this
+ * password for this email (adminCreateLogin.verifyPassword), so the Sheet can never be made to disagree with the login by this call.
+ * Re-reads ONLY the HR-code column of that row to be sure the row still holds this person (it never reads column E), then writes the one
+ * cell. The audit line says a password was set, never what it was.
+ */
+export async function setHrPassword(user, password, changedBy) {
+  if (typeof password !== 'string' || !password) throw new Error('No password to write.')
+  const tab = user.tab || ROLE_TAB
+  const check = await readRange(PEOPLE_SHEET_ID, `${tab}!A${user.rowNumber}:A${user.rowNumber}`)
+  const found = (check[0] || [])[0]
+  if (normCode(found) !== normCode(user.code)) {
+    throw new Error(
+      `Row ${user.rowNumber} now holds \"${norm(found) || '(empty)'}\" `
+      + `but ${user.code} was expected. The sheet changed since it was loaded — `
+      + `nothing was written. Reload the user list and try again.`)
+  }
+  await writeRange(PEOPLE_SHEET_ID, `${tab}!${COL_LETTER[PCOL.pass]}${user.rowNumber}`, [[password]])
+  await logRoleChange({ changedBy, code: user.code, name: user.name, field: 'hr_password', oldValue: '', newValue: '(set)' })
+}
+
+/** Audit line for a login created or found from the Admin page. Never carries a password. */
+export async function logLoginEvent({ changedBy, code, name, event }) {
+  await logRoleChange({ changedBy, code, name, field: 'login', oldValue: '', newValue: event })
 }
 
 export const LOG_HEADER = [
