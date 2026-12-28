@@ -68,7 +68,7 @@ say('email rules')
 
 say('\npassword rules')
 {
-  okk('under 8 characters is refused', /at least 8/.test(H.passwordProblem('Abc1!')) && H.passwordProblem('12345678') === '')
+  okk('under 8 characters is refused (5, and 7 too), exactly 8 is fine', /at least 8/.test(H.passwordProblem('Abc1!')) && /at least 8/.test(H.passwordProblem('Abc123!')) && H.passwordProblem('12345678') === '' && H.MIN_PASSWORD === 8)
   okk('a space at the start or end is refused (HR-code login reads the cell trimmed)', /start or end with a space/.test(H.passwordProblem(' abcdefgh')) && /start or end with a space/.test(H.passwordProblem('abcdefgh ')) && H.passwordProblem('abc defgh') === '')
   okk('mismatch with the confirmation is refused; match passes; confirmation is optional', /do not match/.test(H.passwordProblem(PW, PW2)) && H.passwordProblem(PW, PW) === '' && H.passwordProblem(PW) === '')
   okk('non-strings are refused, not thrown on', [null, undefined, 5, {}].every(v => H.passwordProblem(v) !== ''))
@@ -149,6 +149,23 @@ say('\nthe test sign-in used by "Set HR-code password"')
   okk('a locked-out or offline answer is NOT a mismatch (the page must not say "wrong password")', r.v?.ok === false && r.v.mismatch === false && r.v.code === 'auth/too-many-requests')
   fb = makeFb(); r = await catchOf(H.verifyPassword({ email: 'nope', password: PW }, fb.deps)); const r2 = await catchOf(H.verifyPassword({ email: 'a@b.co', password: 'x' }, fb.deps))
   okk('a bad email or password makes no request', r.v?.ok === false && r2.v?.ok === false && fb.events.length === 0)
+}
+
+say('\nthe texts the page shows')
+{
+  const base = { email: 'a@b.co', role: 'Offline Data Collector', code: 'A-1', hrLogin: true, sendReset: false, collector: true, near: [] }
+  const c = H.buildAddConfirm(base)
+  okk('the Add confirmation names the email, role and HR-code, and says the login is created FIRST', /Email: a@b\.co/.test(c) && /Role: Offline Data Collector/.test(c) && /HR-code: A-1/.test(c) && /login is created FIRST/.test(c) && /nothing is written to the roster/.test(c))
+  okk('...says an EXISTING login is not changed (its password stays) and a reset is OFFERED, not sent', /ALREADY has a login, nothing about it is changed \(its password stays as it is\) and you are offered a reset email/.test(c))
+  okk('...HR-code ticked: says the password is ALSO stored in the Sheet in plain text; reset not ticked: says no reset is sent', /ALSO stored in the Sheet, in plain text/.test(c) && /No reset email is sent/.test(c))
+  okk('...a collector gets the accurate drift warning, the unique-password advice and the never-recreate note', c.includes(H.DRIFT_NOTE) && c.includes(H.UNIQUE_NOTE) && c.includes(H.NEVER_RECREATE_NOTE))
+  const off = H.buildAddConfirm({ ...base, hrLogin: false, sendReset: true, collector: false, near: [{ email: 'ali.one@gmail.com' }, { email: 'a.lione@gmail.com' }] })
+  okk('HR-code unticked says it is NOT enabled and the Sheet password stays blank; reset ticked says it is also sent', /HR-code login is NOT enabled: the Sheet password stays blank/.test(off) && !/ALSO stored in the Sheet/.test(off) && /A reset email is also sent to a@b\.co \(new logins only\)/.test(off))
+  okk('a non-collector gets no drift warning; look-alike Gmail addresses are named with "Continue only if this is a different person"', !off.includes(H.DRIFT_NOTE) && /looks like the same Gmail address: ali\.one@gmail\.com, a\.lione@gmail\.com/.test(off) && /Continue only if this is a different person/.test(off))
+  const cl = H.buildCreateLoginConfirm({ email: 'a@b.co', role: 'Offline Data Collector', sendReset: false, collector: true })
+  okk('the per-row confirmation says the roster is NOT changed and column E is NOT written, and that an existing login is left alone', /roster is NOT changed and column E is NOT written/.test(cl) && /ALREADY has a login, nothing about it is changed/.test(cl) && cl.includes(H.DRIFT_NOTE) && !H.buildCreateLoginConfirm({ email: 'a@b.co', role: 'Training Supporter', collector: false }).includes(H.DRIFT_NOTE))
+  okk('the drift note says exactly what the user would see: "Incorrect email or password" for HR-code login while email login with the new password works, and what fixes it', /reset email/.test(H.DRIFT_NOTE) && /Sheet password does not/.test(H.DRIFT_NOTE) && /\u201cIncorrect email or password\u201d/.test(H.DRIFT_NOTE) && /email login with the new password still works/.test(H.DRIFT_NOTE) && /Set HR-code password/.test(H.DRIFT_NOTE))
+  okk('the reset toast says only what is known', H.resetAcceptedText('x@y.co') === 'Google accepted the request for x@y.co. If nothing arrives in a few minutes, check Spam, or the account may not exist.' && !/sent/i.test(H.resetAcceptedText('x@y.co')))
 }
 
 say('\nthe password stays secret')
