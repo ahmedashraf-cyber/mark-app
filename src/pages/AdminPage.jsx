@@ -13,9 +13,9 @@
  * overwriting the wrong person when the sheet has been sorted underneath us.
  */
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
-import { ALL_ROLES, capabilities } from '../hooks/useAdmin'
+import { ALL_ROLES, capabilities, canUseHrCodeLogin } from '../hooks/useAdmin'
 import {
-  loadUsers, setUserRole, setUserStatus, addUser,
+  loadUsers, setUserRole, setUserStatus, addUser, setHrPassword, logLoginEvent,
   loadQuizzes, setQuizSetting,
   loadRoleAccess, saveRoleAccess, PERMISSIONS,
   loadConfig, setConfigValue,
@@ -30,6 +30,10 @@ import SessionsTable from '../components/SessionsTable'
 import { HALF_CHOICES, EDIT_LOG_TAB, validateSessionEdit, planSessionEdit, scoresWarning } from '../utils/sessionEdit'
 import { toSheetHalf } from '../utils/fieldSheetSync'
 import { showToast } from '../utils/toast'
+import {
+  createLogin, verifyPassword, normEmail, isValidEmail, passwordProblem, passwordStrength, findNearDuplicates, findExactDuplicate,
+  describeAuthError, buildAddConfirm, buildCreateLoginConfirm, resetAcceptedText, DRIFT_NOTE, UNIQUE_NOTE, NEVER_RECREATE_NOTE, MIN_PASSWORD,
+} from '../utils/adminCreateLogin'
 
 const INACTIVE = ['inactive', 'removed', 'disabled', 'no', 'false', '0']
 const isActive = s => !INACTIVE.includes(String(s || '').trim().toLowerCase())
@@ -73,6 +77,19 @@ export default function AdminPage({ role, changedBy, onBack }) {
   )
 }
 
+/** Ask Firebase to send a reset email. Reports exactly what is known: accepted or the real error with its code. Returns true when accepted. */
+async function requestReset(email) {
+  try {
+    await sendPasswordResetEmail(auth, email)
+    showToast(resetAcceptedText(email))
+    return true
+  } catch (e) {
+    const d = describeAuthError(e)
+    showToast(`Could not send the reset (${d.code}): ${d.message}`, 'error')
+    return false
+  }
+}
+
 // ── Users ───────────────────────────────────────────────────────────────────
 
 function UsersSection({ changedBy }) {
@@ -84,6 +101,7 @@ function UsersSection({ changedBy }) {
   const [busy, setBusy]     = useState('')
   const [draft, setDraft]   = useState({})      // code -> pending role
   const [showAdd, setShowAdd] = useState(false)
+  const [dialog, setDialog]   = useState(null)      // { user, mode: 'create' | 'hrpw' }
 
   const refresh = async () => {
     setLoad(true); setErr('')
@@ -118,26 +136,17 @@ function UsersSection({ changedBy }) {
   }
 
   /**
-   * Send a reset email. A client CANNOT set another user's password: Firebase's
-   * updatePassword only works on the signed-in user, and changing someone
-   * else's needs the Admin SDK, which must run server-side — shipping that
-   * credential in the app would let anyone take over any account.
-   *
-   * So the user sets their own password from the emailed link. Note this does
-   * NOT update column E of the roster, so HR-code login for that person would
-   * still use the old stored password — which is why only email-login roles
-   * should be reset this way.
+   * Send a reset email. A client CANNOT set another user's password: the person sets their own from the emailed link.
+   * The library cannot tell whether an email was really queued (Firebase answers "accepted" for an email that has no login), so the
+   * message says only what is known. A reset changes the Firebase password but NOT column E, so for someone who signs in by HR-code the
+   * Sheet password then stops matching: "Set HR-code password" repairs that.
    */
   async function resetPassword(u) {
     if (!u.email) return
-    if (!window.confirm(`Send a password reset email to ${u.email}?`)) return
+    const note = canUseHrCodeLogin(u.role) ? `\n\n\u26A0 ${DRIFT_NOTE}` : ''
+    if (!window.confirm(`Send a password reset email to ${u.email}?${note}`)) return
     setBusy(u.code)
-    try {
-      await sendPasswordResetEmail(auth, u.email)
-      showToast(`Reset email sent to ${u.email}`)
-    } catch (e) {
-      showToast(`Could not send the reset: ${e?.message || e}`, 'error')
-    } finally { setBusy('') }
+    try { await requestReset(u.email) } finally { setBusy('') }
   }
 
   async function toggleStatus(u) {
@@ -186,8 +195,9 @@ function UsersSection({ changedBy }) {
         </div>
       </div>
 
-      {showAdd && <AddUserForm changedBy={changedBy}
-        onDone={() => { setShowAdd(false); refresh() }}/>}
+      {showAdd && <AddUserForm changedBy={changedBy} users={users} onAdded={refresh}/>}
+      {dialog && <LoginDialog key={dialog.mode + ':' + dialog.user.code} user={dialog.user} mode={dialog.mode} changedBy={changedBy}
+        onClose={() => setDialog(null)}/>}
 
       {err && (
         <div className="card" style={{ padding:14, marginBottom:12, fontSize:11,
@@ -251,6 +261,22 @@ function UsersSection({ changedBy }) {
                         onClick={() => resetPassword(u)}>
                         Reset password
                       </button>
+                      <button data-testid="row-create-login" style={{ ...btn, padding:'3px 9px', fontSize:10, marginRight:6 }}
+                        disabled={busy === u.code || !u.email}
+                        title={u.email
+                          ? 'Create the Firebase login for this person (needed before they can sign in or receive a reset email). Changes nothing in the roster.'
+                          : 'No email on record — cannot create a login'}
+                        onClick={() => setDialog({ user: u, mode: 'create' })}>
+                        Create login
+                      </button>
+                      {canUseHrCodeLogin(u.role) && u.email && (
+                        <button data-testid="row-hr-password" style={{ ...btn, padding:'3px 9px', fontSize:10, marginRight:6 }}
+                          disabled={busy === u.code}
+                          title="Store the HR-code login password in the Sheet. Firebase must accept the password first: it is test-signed-in before anything is written."
+                          onClick={() => setDialog({ user: u, mode: 'hrpw' })}>
+                          Set HR-code password
+                        </button>
+                      )}
                       <button style={{ ...btn, padding:'3px 9px', fontSize:10 }}
                         disabled={busy === u.code}
                         onClick={() => toggleStatus(u)}>
@@ -272,43 +298,239 @@ function UsersSection({ changedBy }) {
   )
 }
 
-function AddUserForm({ changedBy, onDone }) {
+/** A password box with its show/hide toggle. The value lives only in the parent's state and is cleared there after use. */
+function PasswordFields({ pw, setPw, pw2, setPw2, show, setShow, idp }) {
+  const strength = passwordStrength(pw), tone = strength === 'strong' ? '#30D158' : strength === 'fair' ? '#FFD60A' : '#FF9500'
+  return (
+    <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr auto', gap:8, alignItems:'center' }}>
+      <input data-testid={idp + '-pw'} type={show ? 'text' : 'password'} autoComplete="new-password" placeholder={`Password (min ${MIN_PASSWORD})`}
+        value={pw} style={inputStyle} onChange={e => setPw(e.target.value)}/>
+      <input data-testid={idp + '-pw2'} type={show ? 'text' : 'password'} autoComplete="new-password" placeholder="Confirm password"
+        value={pw2} style={inputStyle} onChange={e => setPw2(e.target.value)}/>
+      <button type="button" data-testid={idp + '-show'} style={{ ...btn, padding:'4px 10px' }} onClick={() => setShow(v => !v)}>{show ? 'Hide' : 'Show'}</button>
+      <div style={{ gridColumn:'1 / -1', fontSize:10, color:'var(--t-3)', display:'flex', gap:12, flexWrap:'wrap' }}>
+        <span data-testid={idp + '-strength'} style={{ color: pw ? tone : 'var(--t-3)' }}>{pw ? `Strength: ${strength} (a hint only)` : 'Strength: —'}</span>
+        <span data-testid={idp + '-problem'} style={{ color:'#FF9500' }}>{pw || pw2 ? passwordProblem(pw, pw2) : ''}</span>
+      </div>
+    </div>
+  )
+}
+
+/** Lines of a result panel. tone: ok | warn | error. */
+function ResultPanel({ testid, result, children }) {
+  if (!result) return null
+  const col = result.tone === 'error' ? '#FF453A' : result.tone === 'warn' ? '#FF9F0A' : '#30D158'
+  return (
+    <div data-testid={testid} style={{ marginTop:10, padding:'8px 12px', borderRadius:6, fontSize:11, lineHeight:1.6,
+      border:`1px solid ${col}55`, background:`${col}12` }}>
+      {result.lines.map((l, i) => <div key={i} data-testid={testid + '-line'}>{l}</div>)}
+      {result.code && <div data-testid={testid + '-code'} style={{ fontSize:9, color:'var(--t-3)', marginTop:2 }}>{result.code}</div>}
+      {children}
+    </div>
+  )
+}
+
+function AddUserForm({ changedBy, users, onAdded }) {
   const [f, setF] = useState({ name:'', email:'', code:'', role:ALL_ROLES[0] })
+  const [pw, setPw] = useState(''), [pw2, setPw2] = useState(''), [show, setShow] = useState(false)
+  const [sendReset, setSendReset] = useState(false)
+  const [hrTouched, setHrTouched] = useState(false), [hrPick, setHrPick] = useState(true)
   const [busy, setBusy] = useState(false)
+  const [result, setResult] = useState(null)       // { tone, lines[], code?, resetFor? }
+  const collector = canUseHrCodeLogin(f.role)
+  // default ON only where HR-code login exists for the role; otherwise OFF and not selectable
+  const hrLogin = collector && (hrTouched ? hrPick : true)
+  const email = normEmail(f.email)
+  const ready = !!f.code.trim() && isValidEmail(email) && !passwordProblem(pw, pw2) && !busy
 
   async function submit() {
+    setResult(null)
     if (!f.code.trim()) { showToast('An HR-code is required', 'error'); return }
+    if (!email) { showToast('An email is required to create a login', 'error'); return }
+    if (!isValidEmail(email)) { showToast('That email address does not look valid', 'error'); return }
+    const dup = findExactDuplicate(users, { code: f.code, email })
+    if (dup) { setResult({ tone:'error', lines:[`Nothing was created or written. ${dup}`] }); return }
+    const near = findNearDuplicates(users, email)
+    if (!window.confirm(buildAddConfirm({ email, role: f.role, code: f.code.trim(), hrLogin, sendReset, collector, near }))) return
+
+    // The typed password lives in this function's scope only until the two writes below are done; the form state is cleared in `finally`.
+    let secret = pw
     setBusy(true)
     try {
-      await addUser(f, changedBy)
-      showToast(`${f.name || f.code} added as ${f.role}`)
-      onDone()
-    } catch (e) {
-      showToast(e?.message || String(e), 'error')
-    } finally { setBusy(false) }
+      // 1. the Firebase login FIRST. If this fails nothing exists and nothing is written to the roster.
+      let made
+      try { made = await createLogin({ email, password: secret, sendReset }) }
+      catch (e) {
+        setResult({ tone:'error', lines:['\u2718 Nothing was created and nothing was written to the roster.', e?.message || 'The login could not be created.'], code: e?.code || '' })
+        return
+      }
+      const existed = made.status === 'exists'
+      // 2. the roster row. Column E only for a login WE just created with this very password, and only if ticked.
+      const writeE = !existed && hrLogin
+      try { await addUser({ name: f.name, email, code: f.code, role: f.role, password: writeE ? secret : '' }, changedBy) }
+      catch (e) {
+        setResult(existed
+          ? { tone:'warn', lines:['This email already has a login \u2714 (its password was NOT changed).', `Roster row NOT saved \u2718: ${e?.message || e}`,
+              'To finish: press Add again. Nothing else needs undoing.'], resetFor: email }
+          : { tone:'warn', lines:['Login created \u2714 (with the password you typed).', `Roster row NOT saved \u2718: ${e?.message || e}`,
+              'To finish: press Add again with the same email. It will find the login already exists (its password is not changed) and add the row with column E blank. '
+              + 'Then use \u201cSet HR-code password\u201d on that row if HR-code login is wanted.'], resetFor: email })
+        return
+      }
+      logLoginEvent({ changedBy, code: f.code, name: f.name, event: existed ? 'already_existed' : 'created' })
+      const lines = []
+      if (existed) {
+        lines.push('This email already has a login \u2714 \u2014 its password was NOT changed.',
+          `Roster row added \u2714 as ${f.role}.`,
+          'Column E left BLANK: HR-code login is not enabled for this person. Use \u201cSet HR-code password\u201d if they should have it.')
+      } else {
+        lines.push(`Login created \u2714 for ${email}.`, `Roster row added \u2714 as ${f.role}.`,
+          writeE ? 'HR-code password stored in the Sheet (column E) \u2714 \u2014 they can sign in by email AND by HR-code with the same password.'
+                 : 'HR-code login is NOT enabled (column E blank): they sign in by email only.')
+        if (sendReset) lines.push(made.resetSent ? `Reset email requested \u2714 (Google accepted the request for ${email}).`
+          : `Reset email NOT sent \u2718: ${made.resetError?.message || 'unknown reason'}${made.resetError ? ` (${made.resetError.code})` : ''}`)
+        else lines.push('No reset email was sent.')
+      }
+      setResult({ tone: existed ? 'warn' : 'ok', lines, resetFor: existed ? email : '' })
+      showToast(existed ? `${f.name || f.code}: added (login already existed, password unchanged)` : `${f.name || f.code}: login created and added as ${f.role}`)
+      setF(x => ({ ...x, name:'', email:'', code:'' }))
+      onAdded()
+    } finally {
+      secret = null; setPw(''); setPw2(''); setShow(false); setBusy(false)
+    }
   }
+
+  async function sendOffered(to) { await requestReset(to) }
 
   return (
     <div className="card" style={{ padding:14, marginBottom:12 }}>
       <div style={{ fontSize:12, fontWeight:700, marginBottom:10 }}>Add user</div>
-      <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr 1fr 1.4fr auto', gap:8 }}>
-        <input placeholder="HR-code" value={f.code} style={inputStyle}
+      <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr 1.4fr 1.2fr', gap:8, marginBottom:8 }}>
+        <input data-testid="add-code" placeholder="HR-code" value={f.code} style={inputStyle}
           onChange={e => setF({ ...f, code:e.target.value })}/>
-        <input placeholder="Name" value={f.name} style={inputStyle}
+        <input data-testid="add-name" placeholder="Name" value={f.name} style={inputStyle}
           onChange={e => setF({ ...f, name:e.target.value })}/>
-        <input placeholder="Email" value={f.email} style={inputStyle}
+        <input data-testid="add-email" placeholder="Email" value={f.email} style={inputStyle}
           onChange={e => setF({ ...f, email:e.target.value })}/>
-        <select value={f.role} style={{ ...inputStyle, cursor:'pointer' }}
+        <select data-testid="add-role" value={f.role} style={{ ...inputStyle, cursor:'pointer' }}
           onChange={e => setF({ ...f, role:e.target.value })}>
           {ALL_ROLES.map(r => <option key={r} value={r}>{r}</option>)}
         </select>
-        <button className="btn-orange" style={{ padding:'6px 14px', fontSize:11 }}
-          disabled={busy} onClick={submit}>{busy ? 'Adding…' : 'Add'}</button>
       </div>
-      <div style={{ fontSize:10, color:'var(--t-3)', marginTop:8, lineHeight:1.5 }}>
-        No password is set here. The row is created with an empty password
-        column, so this person cannot sign in until one is set deliberately —
-        writing a placeholder would create a working credential.
+      <PasswordFields idp="add" pw={pw} setPw={setPw} pw2={pw2} setPw2={setPw2} show={show} setShow={setShow}/>
+      <div style={{ display:'flex', flexDirection:'column', gap:5, marginTop:10, fontSize:11, color:'var(--t-2)' }}>
+        <label style={{ display:'flex', gap:6, alignItems:'center' }}>
+          <input data-testid="add-reset" type="checkbox" checked={sendReset} onChange={e => setSendReset(e.target.checked)}/>
+          Also send a reset email (new logins only; the person can then choose their own password)
+        </label>
+        <label style={{ display:'flex', gap:6, alignItems:'center', opacity: collector ? 1 : 0.5 }}>
+          <input data-testid="add-hr" type="checkbox" checked={hrLogin} disabled={!collector}
+            onChange={e => { setHrTouched(true); setHrPick(e.target.checked) }}/>
+          Also allow HR-code login (stores the password in the Sheet in plain text)
+        </label>
+        <div data-testid="add-hr-warning" style={{ fontSize:10, color:'#FF9500', marginLeft:20 }}>
+          {collector ? '\u26A0 Anyone with MARK installed can read passwords stored in the Sheet. ' + UNIQUE_NOTE
+                     : 'HR-code login is only for collector roles; this role signs in with email and password.'}
+        </div>
+      </div>
+      <div style={{ display:'flex', alignItems:'center', gap:12, marginTop:10 }}>
+        <button data-testid="add-submit" className="btn-orange" style={{ padding:'6px 14px', fontSize:11 }}
+          disabled={!ready} onClick={submit}>{busy ? 'Working…' : 'Create login & add'}</button>
+        <span style={{ fontSize:10, color:'var(--t-3)', lineHeight:1.5 }}>
+          The login is created first; the roster row only if that works. {NEVER_RECREATE_NOTE}
+        </span>
+      </div>
+      <ResultPanel testid="add-result" result={result}>
+        {result?.resetFor && (
+          <button data-testid="add-send-reset" style={{ ...btn, marginTop:6 }} onClick={() => sendOffered(result.resetFor)}>
+            Send a reset email to {result.resetFor}
+          </button>
+        )}
+      </ResultPanel>
+    </div>
+  )
+}
+
+/** The small dialog behind the two per-row actions. mode 'create': Create login (no roster change). mode 'hrpw': Set HR-code password. */
+function LoginDialog({ user, mode, changedBy, onClose }) {
+  const [pw, setPw] = useState(''), [pw2, setPw2] = useState(''), [show, setShow] = useState(false)
+  const [sendReset, setSendReset] = useState(false), [busy, setBusy] = useState(false)
+  const [result, setResult] = useState(null)
+  const collector = canUseHrCodeLogin(user.role)
+  const ready = !busy && !passwordProblem(pw, pw2)
+
+  async function run() {
+    setResult(null)
+    if (mode === 'create' && !window.confirm(buildCreateLoginConfirm({ email: user.email, role: user.role, sendReset, collector }))) return
+    let secret = pw
+    setBusy(true)
+    try {
+      if (mode === 'create') {
+        let made
+        try { made = await createLogin({ email: user.email, password: secret, sendReset }) }
+        catch (e) { setResult({ tone:'error', lines:['\u2718 Nothing was created.', e?.message || 'The login could not be created.'], code: e?.code || '' }); return }
+        logLoginEvent({ changedBy, code: user.code, name: user.name, event: made.status === 'exists' ? 'already_existed' : 'created' })
+        if (made.status === 'exists') {
+          setResult({ tone:'warn', lines:['This email already has a login \u2714 \u2014 its password was NOT changed.', 'The roster and column E were not changed.'], resetFor: made.email })
+        } else {
+          const lines = [`Login created \u2714 for ${made.email}.`, 'The roster and column E were not changed. Use \u201cSet HR-code password\u201d if they should sign in by HR-code.']
+          if (sendReset) lines.push(made.resetSent ? `Reset email requested \u2714 (Google accepted the request for ${made.email}).`
+            : `Reset email NOT sent \u2718: ${made.resetError?.message || 'unknown reason'}${made.resetError ? ` (${made.resetError.code})` : ''}`)
+          setResult({ tone:'ok', lines })
+        }
+        showToast(`${user.name || user.code}: ${made.status === 'exists' ? 'login already existed, password unchanged' : 'login created'}`)
+      } else {
+        // Prove the password first: only a password Firebase accepts is ever written to the Sheet.
+        const v = await verifyPassword({ email: user.email, password: secret })
+        if (!v.ok) {
+          setResult({ tone:'error', lines:['\u2718 Nothing was written to the Sheet.', v.mismatch
+            ? 'That is not this login\u2019s current password in Firebase (or there is no login yet). If they chose a new one from a reset email, type that one; if there is no login, use Create login first.'
+            : v.message], code: v.code })
+          return
+        }
+        try { await setHrPassword(user, secret, changedBy) }
+        catch (e) { setResult({ tone:'warn', lines:['The password is correct in Firebase \u2714 but the Sheet write failed \u2718. Nothing in Firebase changed.', e?.message || String(e), 'Press the button again to retry.'] }); return }
+        setResult({ tone:'ok', lines:['Verified with Firebase \u2714 and stored in the Sheet (column E) \u2714.', 'HR-code login now works with this password; so does email login.'] })
+        showToast(`${user.name || user.code}: HR-code password stored`)
+      }
+    } finally { secret = null; setPw(''); setPw2(''); setShow(false); setBusy(false) }
+  }
+
+  return (
+    <div data-testid="login-dialog" style={{ position:'fixed', inset:0, zIndex:60, background:'rgba(0,0,0,0.55)', display:'flex', alignItems:'center', justifyContent:'center' }}>
+      <div className="card" style={{ width:520, maxWidth:'94vw', padding:20 }}>
+        <div style={{ fontSize:14, fontWeight:700, marginBottom:4 }}>{mode === 'create' ? 'Create login' : 'Set HR-code password'}</div>
+        <div style={{ fontSize:11, color:'var(--t-3)', marginBottom:10 }}>{user.name || user.code} · {user.email} · {user.role || 'no role'}</div>
+        <div style={{ fontSize:11, color:'var(--t-2)', lineHeight:1.55, marginBottom:10 }}>
+          {mode === 'create'
+            ? 'Creates the Firebase login with the password you type. The roster row is not changed. If the email already has a login, that login is left exactly as it is.'
+            : 'Type the password this person uses. It is checked against Firebase first (a test sign-in); only if Firebase accepts it is it stored in the Sheet, so the Sheet can never disagree with the login.'}
+        </div>
+        <PasswordFields idp="dlg" pw={pw} setPw={setPw} pw2={pw2} setPw2={setPw2} show={show} setShow={setShow}/>
+        {mode === 'create' && (
+          <label style={{ display:'flex', gap:6, alignItems:'center', marginTop:10, fontSize:11, color:'var(--t-2)' }}>
+            <input data-testid="dlg-reset" type="checkbox" checked={sendReset} onChange={e => setSendReset(e.target.checked)}/>
+            Also send a reset email (new logins only)
+          </label>
+        )}
+        <div style={{ fontSize:10, color:'#FF9500', marginTop:10, lineHeight:1.5 }}>
+          {collector && <div data-testid="dlg-drift">⚠ {DRIFT_NOTE}</div>}
+          <div>{UNIQUE_NOTE}</div>
+          <div>{NEVER_RECREATE_NOTE}</div>
+        </div>
+        <ResultPanel testid="dlg-result" result={result}>
+          {result?.resetFor && (
+            <button data-testid="dlg-send-reset" style={{ ...btn, marginTop:6 }} onClick={() => requestReset(result.resetFor)}>
+              Send a reset email to {result.resetFor}
+            </button>
+          )}
+        </ResultPanel>
+        <div style={{ display:'flex', gap:8, justifyContent:'flex-end', marginTop:14 }}>
+          <button data-testid="dlg-cancel" style={btn} disabled={busy} onClick={onClose}>Close</button>
+          <button data-testid="dlg-submit" className="btn-orange" style={{ padding:'6px 14px', fontSize:11 }} disabled={!ready} onClick={run}>
+            {busy ? 'Working…' : mode === 'create' ? 'Create login' : 'Verify & store'}
+          </button>
+        </div>
       </div>
     </div>
   )
