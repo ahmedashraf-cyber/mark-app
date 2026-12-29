@@ -20,7 +20,7 @@ ok('normMode is untouched: unknown still means the old "partial" behaviour', nor
 ok('filter options: the three names in order, with the STORED value as each option value', J(modeFilterOptions()) === '[{"value":"partial","label":"Selected events"},{"value":"all","label":"Full half"},{"value":"pressure_room","label":"Pressure"}]')
 
 console.log('\nthe screens that print the name read from it')
-const FILES = ['src/components/HalvesTable.jsx', 'src/components/SessionsTable.jsx', 'src/utils/myHalves.js', 'src/utils/savedHalf.js', 'src/utils/halvesScores.js', 'src/utils/sessionScores.js', 'src/pages/FieldPage.jsx']
+const FILES = ['src/components/HalvesTable.jsx', 'src/components/SessionsTable.jsx', 'src/utils/myHalves.js', 'src/utils/savedHalf.js', 'src/utils/halvesScores.js', 'src/utils/sessionScores.js', 'src/pages/FieldPage.jsx']   // the two scores files print no name at all (their CSV keeps the stored code)
 const OLD = ['Not all events', 'not all events', 'Pressure room']
 for (const f of FILES) {
   const src = fs.readFileSync(f, 'utf8')
@@ -36,8 +36,8 @@ for (const f of FILES) {
   const get = (cols, key) => cols.find(c => c.key === key)
   for (const [name, cols] of [['halvesScores', HALF_COLS], ['sessionScores', SESS_COLS]]) {
     const m = get(cols, 'method')
-    ok(`${name}: the exported Method column shows the same name as the screen`, m.csv({ collection_method: 'partial' }) === 'Selected events' && m.csv({ collection_method: 'all' }) === 'Full half' && m.csv({ collection_method: 'pressure_room' }) === 'Pressure')
-    ok(`${name}: a blank or unknown value is exported exactly as before; sorting still uses the STORED value`, m.csv({ collection_method: '' }) === '' && m.csv({}) === '' && m.csv({ collection_method: 'xyz' }) === 'xyz' && m.sort({ collection_method: 'all' }) === 'all' && m.sort({ collection_method: 'pressure_room' }) === 'pressure_room')
+    ok(`${name}: the exported Method column keeps the RAW stored codes (decision): partial / all / pressure_room, never the names`, m.csv({ collection_method: 'partial' }) === 'partial' && m.csv({ collection_method: 'all' }) === 'all' && m.csv({ collection_method: 'pressure_room' }) === 'pressure_room')
+    ok(`${name}: a blank stays blank and an unknown value is exported as stored; sorting uses the STORED value too`, m.csv({ collection_method: '' }) === '' && m.csv({}) === '' && m.csv({ collection_method: 'xyz' }) === 'xyz' && m.sort({ collection_method: 'all' }) === 'all' && m.sort({ collection_method: 'pressure_room' }) === 'pressure_room')
   }
 }
 ok('saved-half line: "full half" / "selected events" / "pressure"; a blank method keeps "method ?", an unknown one is shown as stored', (() => {
