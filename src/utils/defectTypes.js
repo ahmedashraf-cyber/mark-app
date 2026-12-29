@@ -83,6 +83,8 @@ const FALLTHROUGH_MODULE = {
   'unknown-pass-end':  'D',
   'formation':         'A',
   'goal-keeper':       'B',   // its sub-actions are already in DT_EXTRA_B
+  'shot-redirect':     'A',   // v7.12.40: scored with the Shot (module A). Only the split classifier (Comparison) reads this table;
+                              // Scout/Audit's classifyEventModule is untouched and never sees a Tag-only event.
 }
 
 /**

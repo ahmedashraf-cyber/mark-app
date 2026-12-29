@@ -33,6 +33,8 @@ const DOC_EVENT_NAME = {
   // separate events. All four are "pass" to the document; toDocEvent supplies
   // the distinguishing type.
   pass: 'pass', pass_first_time: 'pass', pass_interception: 'pass', pass_recovery: 'pass',
+  // Shot (redirect) is the document's shot with type redirect ("shot field type is redirect", phaseRules.js)
+  shot_redirect: 'shot',
 }
 const docEventName = markId => DOC_EVENT_NAME[markId] || String(markId).replace(/_/g, '-')
 
@@ -111,6 +113,8 @@ export function toDocEvent(markEvent, { team, part }) {
   if (PASS_EVENT_TYPE[id]) add('type', PASS_EVENT_TYPE[id])
   // a plain pass carries its type from the pass-type step (TYPE_KICK_OFF …)
   if (id === 'pass' && markEvent.passType) add('type', docValue(markEvent.passType))
+  // a Shot (redirect) always has the shot type redirect; it is never asked
+  if (id === 'shot_redirect') add('type', 'redirect')
 
   // ball recovery: the document's "fail" is MARK's "incomplete"
   if (id === 'ball_recovery' && fields.outcome?.has('incomplete')) {
