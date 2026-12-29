@@ -1,4 +1,5 @@
 // The per-mode tables and key maps, the post-shot sequence rule (7c) and the Reception rule. Pure; synthetic fixtures.
+import { EVENT_REGISTRY } from '../config/fieldConfig.js'
 import { TAG_EVENTS, TAG_EVENT_BY_ID, EVENT_BY_ID, FIELD_EVENTS, optionsWithLegacy, legacyLabel, tagGroupsForEvent, getGroupOptions } from './fieldExtras.js'
 import { normMode, keyMapFor, keyCollisions, keyOf, closePairsFor, isEventInMode, sidebarFor, offeredAfterShot, TAG_MODE_IDS, MODE_LABEL } from './tagModes.js'
 import { checkShotSequence, allowedNextText, NO_OPEN_SHOT_MESSAGE } from './shotSequence.js'
@@ -76,6 +77,7 @@ ok('Pass → Block (NO Deflection) → Reception: BLOCKED', !receptionDecision([
 ok('Shot → Block(Deflection) → Reception: BLOCKED (the Block closed the shot)', !receptionDecision([E('shot', 'home'), E('block', 'away', { ...DEFL, closesEventId: 'shot' })]).allowed)
 ok('...also when the Block carries no marker: the event before it is a Shot, not a Pass', !receptionDecision([E('shot', 'home'), E('block', 'away', DEFL)]).allowed)
 ok('Shot (redirect) → Block(Deflection) → Reception: BLOCKED', !receptionDecision([E('shot', 'home'), E('shot_redirect', 'home'), E('block', 'away', { ...DEFL, closesEventId: 'shot' })]).allowed)
+ok('a Block that CLOSED a shot is never a block of a Pass, even when, by video time, a Pass sits right before it (shot at 10 s, Pass at 20 s, Block at 21 s)', !receptionDecision([E('shot', 'home'), E('pass', 'home'), E('block', 'away', { ...DEFL, closesEventId: 'shot' })]).allowed && receptionDecision([E('shot', 'home'), E('pass', 'home'), E('block', 'away', DEFL)]).allowed)
 ok('Reception → Block(Deflection) → Reception: BLOCKED (the Block is not a block of a Pass)', !receptionDecision([E('reception', 'home'), E('block', 'away', DEFL)]).allowed)
 ok('a Block alone, a Reception first, a Card after a Pass: all BLOCKED', !receptionDecision([E('block', 'away', DEFL)]).allowed && !receptionDecision([]).allowed && !receptionDecision([E('pass', 'home'), E('card', 'home')]).allowed)
 ok('a passer with no team gives allowed with no team (the page then asks, never guesses)', J(receptionDecision([E('pass', null), E('block', 'away', DEFL)])) === J({ allowed: true, viaBlock: true, team: null }))
@@ -96,6 +98,26 @@ console.log('\nlegacy codes stay readable (Tag Editor, old sessions)')
   ok('a multi-select cell is ONE read-only entry "A + B", and it is not called legacy when every part is still offered', multi.length === 3 && multi[2].label === 'Aerial won + Through ball' && !multi[2].legacy)
   ok('the Tag Editor groups come from the Tag definitions: Shot (redirect) has a chain, End shot has no Redirect', tagGroupsForEvent('shot_redirect', ['BODY_HEAD']).map(x => x.id).join() === 'body_part,extras,technique,gk_body_state' && tagGroupsForEvent('end_shot').find(x => x.id === 'outcome').options.length === 3)
   ok('every Tag event that has groups resolves a chain without throwing (no unknown event, no empty variant)', TAG_EVENTS.every(e => { try { return Array.isArray(tagGroupsForEvent(e.id)) } catch { return false } }))
+}
+
+console.log('\nthe Tag definitions (each approved item), and the untouched ones Drill reads')
+{
+  const T = TAG_EVENT_BY_ID, F = EVENT_BY_ID
+  const types = d => d.typeGroup.options.map(o => o.code)
+  ok('Goal keeper (Tag): 6 offered types in Not all events, no "Save (Success / SE)"; the 2 All-events types stay', !types(T.goal_keeper).includes('GK_TYPE_SAVE_SUCCESS') && types(T.goal_keeper).length === 7 && types(T.goal_keeper).includes('GK_TYPE_SAVE_ATTEMPT') && types(T.goal_keeper).includes('GK_TYPE_CONCEDED_NO_SAVE'))
+  ok('...Drill still sees all 8 (with Save (Success / SE) at key 5)', types(F.goal_keeper).length === 8 && F.goal_keeper.typeGroup.options.find(o => o.code === 'GK_TYPE_SAVE_SUCCESS').toggleKey === '5')
+  ok('...the Save (Success / SE) VARIANT is still there, so an old saved event still resolves its groups', T.goal_keeper.variants.variants.some(v => v.when.includes('GK_TYPE_SAVE_SUCCESS')))
+  const sa = d => d.variants.variants.find(v => v.when.includes('GK_TYPE_SAVE_ATTEMPT')).groups.map(g => g.id).join()
+  ok('Save attempt (Tag) does NOT ask Miscommunication; every other GK type still does', sa(T.goal_keeper) === 'outcome' && sa(F.goal_keeper) === 'outcome,miscommunication' && ['GK_TYPE_COLLECTED', 'GK_TYPE_PUNCH', 'GK_TYPE_KEEPER_SWEEPER', 'GK_TYPE_SAVE_WON', 'GK_TYPE_SAVE_SUCCESS'].every(c => T.goal_keeper.variants.variants.find(v => v.when.includes(c)).groups.some(g => g.id === 'miscommunication')))
+  ok('Fifty fifty (Tag) asks Outcome first, then the extras; Drill keeps extras first; toggle keys of every option are unchanged', T.fifty_fifty.groups.map(g => g.id).join() === 'outcome,extras' && F.fifty_fifty.groups.map(g => g.id).join() === 'extras,outcome' && J(T.fifty_fifty.groups[0].options.map(o => o.toggleKey)) === '["1","2"]' && J(T.fifty_fifty.groups[1].options.map(o => o.toggleKey)) === '["1","2"]')
+  ok('Camera off / on (Tag) are noTeam; the original definitions are not', T.camera_off.noTeam && T.camera_on.noTeam && !F.camera_off.noTeam && !F.camera_on.noTeam)
+  ok('End shot (Tag): Post, Wayward, Out endline (keys 1 2 3); no Redirect; Drill keeps Redirect at 4', J(T.end_shot.groups[0].options.map(o => o.code)) === '["END_SHOT_POST","END_SHOT_WAYWARD","END_SHOT_OUT_ENDLINE"]' && F.end_shot.groups[0].options.some(o => o.code === 'END_SHOT_REDIRECT' && o.toggleKey === '4'))
+  ok('Shot (redirect): key Z, offered after Shot, Drill-hidden, tag-only, type SHOT_TYPE_REDIRECT, continues "shot", asks no Outcome', T.shot_redirect.hotkey === 'Z' && T.shot_redirect.drillHidden && T.shot_redirect.tagOnly && T.shot_redirect.autoType.code === 'SHOT_TYPE_REDIRECT' && T.shot_redirect.continuesEventId === 'shot' && !T.shot_redirect.variants.variants.some(v => v.groups.some(g => g.id === 'outcome')) && T.shot.variants.variants.every(v => v.groups.some(g => g.id === 'outcome')))
+  ok('Shot (redirect) has the SAME other groups as Shot, including the new body-state group, for every body part', T.shot.variants.variants.every((v, i) => J(v.groups.filter(g => g.id !== 'outcome').map(g => g.id)) === J(T.shot_redirect.variants.variants[i].groups.map(g => g.id)) && v.groups.find(g => g.id === 'gk_body_state') === T.shot_redirect.variants.variants[i].groups.find(g => g.id === 'gk_body_state')))
+  ok('Shot (Tag) body state: Set / Prone / Moving on the SAME group id and the existing GK_STANCE_* codes (no old code reused for a new label)', J(T.shot.variants.variants[0].groups.find(g => g.id === 'gk_body_state').options.map(o => o.code)) === '["GK_STANCE_SET","GK_STANCE_PRONE","GK_STANCE_MOVING"]')
+  ok('the other events are the SAME objects as Drill reads (nothing else was copied or changed)', TAG_EVENTS.filter(e => !['shot', 'shot_redirect', 'end_shot', 'goal_keeper', 'fifty_fifty', 'camera_off', 'camera_on'].includes(e.id)).every(e => e === EVENT_BY_ID[e.id]))
+  const reg = EVENT_REGISTRY.find(e => e.code === 'shot_redirect')
+  ok('registry: shot_redirect is id 1140 (in the 1xxx Offense range; Self-Review groups 2xxx Defense, 3xxx-8xxx Close), with no duplicate id', reg?.numericId === 1140 && reg.label === 'Shot (redirect)' && new Set(EVENT_REGISTRY.map(e => e.numericId)).size === EVENT_REGISTRY.length)
 }
 
 console.log(`\n${pass} passed, ${fail} failed`)

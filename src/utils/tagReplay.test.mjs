@@ -115,5 +115,29 @@ console.log('\nthe replay is careful')
   const r = R(ev, 'all')
   ok('All events: the chain runs and terminates', r.events.length === 4)
 }
+
+console.log('\nReception in the replay follows video time, as the page does')
+{
+  const DEFL = [{ groupId: 'extras', selections: [{ code: 'EXTRA_DEFLECTION' }] }]
+  // committed in this order, but the Block is EARLIER in the video than the Pass (tagged out of order): by video time the Pass is the event before the Reception
+  const ev = [E(1, 'block', 'away', 5, { groups: DEFL }), E(2, 'pass', 'home', 20), E(3, 'reception', 'home', 21)]
+  const r = R(ev, 'all')
+  ok('a Reception that follows a Pass by video time is fine (no problem reported)', !r.issues.some(i => i.kind === 'reception'), J(r.issues))
+  const bad = R([E(1, 'pass', 'home', 5), E(2, 'tackle', 'away', 6), E(3, 'reception', 'home', 7)], 'all')
+  ok('a Reception after a tackle is reported', bad.issues.some(i => i.id === 'e3' && i.kind === 'reception'))
+}
+
+console.log('\nthe replay never writes what it should not')
+{
+  // the End shot is ALREADY stored as an orphan would be (incomplete, no duration): deleting its Shot has nothing to write
+  const ev = [E(1, 'shot', 'home', 10, { pair_id: 'S1000000_1', pair_status: 'complete' }), E(2, 'end_shot', 'home', 12, { groups: OUTCOME, src: 'inherited', pair_id: 'S1000000_1', pair_status: 'incomplete', duration_ms: null, closesEventId: 'shot' })]
+  ok('a value the delete would "change" to what is ALREADY stored is not written again', J(D(ev, 'e1').patches) === '{}', J(D(ev, 'e1').patches))
+  ok('nextSeq is the HIGHEST of several remaining (3, 5, 9 minus 3 → 9)', D([E(3, 'pass', 'home', 1), E(5, 'pass', 'home', 2), E(9, 'pass', 'home', 3)], 'e3').nextSeq === 9)
+  const man = replayFull([E(1, 'shot', 'home', 10), E(2, 'end_shot', 'away', 12, { groups: OUTCOME, src: 'manual' })], 'partial' && { mode: 'partial', sessionId: SID })
+  ok('a MANUAL End shot team (away, while the shot is home) is never changed', man.events.find(e => e.id === 'e2').team === 'away')
+  const keep = [E(1, 'dribble', 'home', 5), E(2, 'out', 'home', 8, { groups: [{ groupId: 'location', selections: [{ code: 'LOC_SIDELINE' }] }] }), E(3, 'pass', 'away', 12, { type: { code: 'TYPE_THROW_IN' }, typeSource: 'manual' })]
+  ok('a MANUAL pass type is never recomputed, even right after the Out that is deleted', J(D(keep, 'e2').patches) === '{}', J(D(keep, 'e2').patches))
+}
+
 console.log(`\n${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

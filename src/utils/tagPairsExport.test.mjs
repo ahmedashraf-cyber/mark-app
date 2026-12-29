@@ -1,6 +1,7 @@
 // (1) the Model Editor's pair derivation with the new closers and Shot (redirect) rows, and (2) the export's compact event_seq. Synthetic fixtures.
 import { deriveEventFields } from './modelAnswers.js'
 import { buildEventRows } from './fieldSheetSync.js'
+import { rebuildFromEvents } from './tagRebuild.js'
 import { EVENT_COLUMNS } from '../config/fieldConfig.js'
 let pass = 0, fail = 0
 const ok = (n, c, d = '') => { c ? pass++ : fail++; console.log(`${c ? '  ✓' : '  ✗'} ${n}${!c && d ? '   [' + String(d).slice(0, 300) + ']' : ''}`) }
@@ -43,5 +44,16 @@ const ev = (seq, id, sec, o = {}) => ({ id: 'e' + seq + id, sessionId: 'S1000000
   ok('when ANY event has no event_seq (the oldest events) nothing is compacted: the old rule applies (position)', old.map(r => r[seqCol]).join() === '1,2')
   ok('no event is exported twice or dropped', buildEventRows([ev(1, 'pass', 1), ev(3, 'pass', 3), ev(6, 'pass', 6)]).length === 3)
 }
+console.log('\nreopening a saved half rebuilds the open shot sequence')
+{
+  const e = (seq, id, sec, o = {}) => ({ id: 'r' + seq, sessionId: 'S1000000', event_seq: seq, eventId: id, videoTimeSec: sec, video_time_ms: sec * 1000, team: 'home', pair_id: o.pair_id || null, closesEventId: o.closesEventId || null })
+  const a = rebuildFromEvents([e(1, 'shot', 10, { pair_id: 'P' }), e(2, 'shot_redirect', 11, { pair_id: 'P' }), e(3, 'block', 12, { pair_id: 'P', closesEventId: 'shot' })])
+  ok('Shot → Z → Block (a Block that closed the shot): NOTHING is open after reopening', J(a.openPairs) === '{}' && J(a.openStates) === '{}', J(a.openPairs))
+  const b = rebuildFromEvents([e(1, 'shot', 10, { pair_id: 'P' }), e(2, 'shot_redirect', 11, { pair_id: 'P' })])
+  ok('Shot → Z with no closer: the shot is open, and BOTH rows are members of the open pair', b.openPairs.shot?.pairId === 'P' && J(b.openPairs.shot.memberIds) === '["r1","r2"]' && b.openStates.shot?.team === 'home', J(b.openPairs))
+  const c = rebuildFromEvents([e(1, 'shot', 10, { pair_id: 'P' }), e(2, 'goal_keeper', 11, { pair_id: 'P', closesEventId: 'shot' }), e(3, 'shot', 20, { pair_id: 'Q' }), e(4, 'shot_redirect', 21, { pair_id: 'Q' })])
+  ok('a closed pair then a new open one: only the new one is open', c.openPairs.shot.pairId === 'Q' && J(c.openPairs.shot.memberIds) === '["r3","r4"]')
+}
+
 console.log(`\n${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

@@ -76,7 +76,8 @@ export function replayFull(input, opts = {}) {
         if (!chk.ok) issue(e, 'sequence', chk.message)
       }
       if (mode === MODE_ALL && id === 'reception') {
-        const d = receptionDecision(list.slice(0, i))
+        // the page judges "the event before" by VIDEO time (its list is time-sorted), so the replay does the same
+        const d = receptionDecision(list.slice(0, i).sort((a, b) => (a.videoTimeSec || 0) - (b.videoTimeSec || 0)))
         if (!d.allowed) issue(e, 'reception', 'This Reception no longer follows a Pass (or a deflected Block of a Pass).')
         else if (d.viaBlock && d.team && e.teamSource === 'inferred') { e.team = d.team; autoTeam.add(e.id) }
       }
