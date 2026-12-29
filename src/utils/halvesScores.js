@@ -19,6 +19,7 @@
  * Why session id, not match id + HR code: a scores row copies its match_id and half from the MODEL session at run
  * time, and Admin can correct a session's match_id or half afterwards. Joining on those would link the wrong run.
  */
+import { modeLabel } from '../config/collectionModes'
 import { toSheetHalf } from './fieldSheetSync'
 import { EDIT_LOG_HEADER } from './sessionEdit'
 import { canonHr } from './hrCode'
@@ -203,7 +204,7 @@ export const COLUMNS = [
   { key: 'name', label: 'Name', def: false, sort: r => lower(r.collectorName), csv: sv('collectorName') },
   { key: 'role', label: 'Role', def: false, sort: r => lower(r.collectorRole), csv: sv('collectorRole') },
   { key: 'email', label: 'Email', def: false, sort: r => lower(r.collector_email), csv: sv('collector_email') },
-  { key: 'method', label: 'Method', def: true, sort: sv('collection_method'), csv: sv('collection_method') },
+  { key: 'method', label: 'Method', def: true, sort: sv('collection_method'), csv: r => modeLabel(r.collection_method) || sv('collection_method')(r) },
   { key: 'events', label: 'Events', def: true, sort: r => r.events, csv: r => (r.events === null ? '' : String(r.events)) },
   { key: 'overall', label: 'Overall', def: true, sort: scoreSort('overall'), csv: scoreCsv('overall') },
   ...MODULES.map(([k, , label]) => ({ key: k, label: label, def: k === 'to' || k === 'pressure', sort: scoreSort(k), csv: scoreCsv(k) })),

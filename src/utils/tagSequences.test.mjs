@@ -10,7 +10,7 @@ const J = JSON.stringify
 
 console.log('the three modes')
 ok('older / blank / unknown sessions behave as Not all events', ['', null, undefined, 'partial', 'x', 'ALL'].every(m => normMode(m) === 'partial') && normMode('all') === 'all' && normMode('pressure_room') === 'pressure_room')
-ok('the labels', MODE_LABEL.partial === 'Not all events' && MODE_LABEL.all === 'All events' && MODE_LABEL.pressure_room === 'Pressure room')
+ok('the labels (the central map: Selected events / Full half / Pressure)', MODE_LABEL.partial === 'Selected events' && MODE_LABEL.all === 'Full half' && MODE_LABEL.pressure_room === 'Pressure')
 ok('NO mode binds one key to two events (checked for every mode)', TAG_MODE_IDS.every(m => keyCollisions(m).length === 0), J(TAG_MODE_IDS.map(m => keyCollisions(m))))
 for (const m of ['partial', 'all']) {
   const km = keyMapFor(m)

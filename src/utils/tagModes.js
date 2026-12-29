@@ -2,9 +2,9 @@
  * tagModes.js: what each Tag collection mode offers: its events, its keys, its palette. PURE.
  * ============================================================================
  * Three modes, chosen on the start screen and stored on the session as collectionMethod:
- *   'partial'        Not all events
- *   'all'            All events
- *   'pressure_room'  Pressure room: Pressure start / Pressure end (G, a toggle) plus Half start / Half end
+ *   'partial'        Selected events   (was "Not all events")
+ *   'all'            Full half         (was "All events")
+ *   'pressure_room'  Pressure          (was "Pressure room"): Pressure start / Pressure end (G, a toggle) plus Half start / Half end
  *
  * Until v7.12.40 there was ONE key map for every mode (EVENT_BY_KEY, built once). Now each mode has its own, built from the Tag definitions
  * and the events the mode offers, so switching mode swaps the whole map and nothing stale can stay bound:
@@ -13,10 +13,11 @@
  * An older session with no method, or one this code does not know, behaves as Not all events (that is what it was collected as).
  */
 import { TAG_EVENTS, TAG_OPEN_STATE_PAIRS } from './fieldExtras'
+import { MODE_LABEL } from '../config/collectionModes'
 
 export const MODE_PARTIAL = 'partial', MODE_ALL = 'all', MODE_PRESSURE_ROOM = 'pressure_room'
 export const TAG_MODE_IDS = [MODE_PARTIAL, MODE_ALL, MODE_PRESSURE_ROOM]
-export const MODE_LABEL = { partial: 'Not all events', all: 'All events', pressure_room: 'Pressure room' }
+export { MODE_LABEL }   // the names live in ONE place: src/config/collectionModes.js
 
 /** What the session's collectionMethod means to Tag. null / '' / unknown = Not all events. */
 export const normMode = m => (m === MODE_ALL || m === MODE_PRESSURE_ROOM) ? m : MODE_PARTIAL

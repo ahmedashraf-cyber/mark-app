@@ -53,6 +53,7 @@ import {
   POSSESSION_RULES, resolveTeam, applyFlip, getGroupOptions,
   needsExplicitTeam, teamNotMeaningful, getMiscommunicationTeam,
 } from '../utils/fieldExtras'
+import { MODE_LABEL } from '../config/collectionModes'
 import { normMode, keyMapFor, closePairsFor, isEventInMode, sidebarFor, MODE_PRESSURE_ROOM } from '../utils/tagModes'
 import { checkShotSequence, teamWord } from '../utils/shotSequence'
 import { receptionDecision } from '../utils/receptionRule'
@@ -983,6 +984,13 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
     // stoppage open there is nothing to inherit from, so it falls through and asks 1/2.
     if (eventDef.id === 'end_stoppage') {
       const t = pairedOpenerTeam('stoppage')
+      if (t) { proceed(t, 'inherited'); return }
+    }
+
+    // Pressure mode (7.12.41): Pressure end takes the team of the Pressure start it closes ('inherited'), never asked. If that team is unknown
+    // (a reopened older half) there is nothing to inherit, so it falls through and asks 1/2, as it always did. (Full half already inherits below.)
+    if (mode === MODE_PRESSURE_ROOM && eventDef.id === 'pressure_end' && !editing) {
+      const t = pairedOpenerTeam('pressure_start')
       if (t) { proceed(t, 'inherited'); return }
     }
 
@@ -2117,19 +2125,19 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
           </div>
           <div style={{ display:'grid', gap:10, marginBottom:20 }}>
             <button data-testid="method-partial" style={opt(collectionMethod === 'partial')} onClick={() => pick('partial')}>
-              <div style={{ fontSize:13, fontWeight:700 }}>Not all events</div>
+              <div style={{ fontSize:13, fontWeight:700 }}>{MODE_LABEL.partial}</div>
               <div style={{ fontSize:11, color:'var(--t-3)', marginTop:3 }}>
                 Tag only the events your trainer asked for. Every event asks Home or Away.
               </div>
             </button>
             <button data-testid="method-all" style={opt(collectionMethod === 'all')} onClick={() => pick('all')}>
-              <div style={{ fontSize:13, fontWeight:700 }}>All events</div>
+              <div style={{ fontSize:13, fontWeight:700 }}>{MODE_LABEL.all}</div>
               <div style={{ fontSize:11, color:'var(--t-3)', marginTop:3 }}>
                 Tag every event in the half, in order.
               </div>
             </button>
             <button data-testid="method-pressure-room" style={opt(collectionMethod === 'pressure_room')} onClick={() => pick('pressure_room')}>
-              <div style={{ fontSize:13, fontWeight:700 }}>Pressure room</div>
+              <div style={{ fontSize:13, fontWeight:700 }}>{MODE_LABEL.pressure_room}</div>
               <div style={{ fontSize:11, color:'var(--t-3)', marginTop:3 }}>
                 Tag only Pressure start / Pressure end (G), plus Half start and Half end. Every event asks Home or Away.
               </div>
