@@ -114,8 +114,16 @@ function EventCard({ ev, active, onClick, disabled = false }) {
 
 // insertAfter (optional, FIELD only): { [eventId]: node } — a node rendered directly under that
 // event's card. Scout passes nothing, so its panel is exactly as before.
-function EventsSidebar({ side, activeKey, onMouseEvent, extraItems, insertAfter, readOnly = false }) {
-  const events = side === 'left' ? LEFT_EVENTS : RIGHT_EVENTS
+// tagMode (FIELD only, from tagModes.sidebarFor): { only, hide, keys, addAfter } for the collection mode. Scout passes nothing, so its panel is exactly as before.
+function EventsSidebar({ side, activeKey, onMouseEvent, extraItems, insertAfter, readOnly = false, tagMode = null }) {
+  let events = side === 'left' ? LEFT_EVENTS : RIGHT_EVENTS
+  if (tagMode) {
+    events = events
+      .filter(e => (!tagMode.only || tagMode.only.includes(e.id)) && !(tagMode.hide || []).includes(e.id))
+      .map(e => (tagMode.keys && Object.prototype.hasOwnProperty.call(tagMode.keys, e.id)) ? { ...e, key: tagMode.keys[e.id] } : e)
+    const adds = (tagMode.addAfter || []).filter(a => side === 'left')      // Shot (redirect) sits in the left panel, right under Shot
+    events = events.flatMap(e => [e, ...adds.filter(a => a.afterId === e.id).map(a => a.card)])
+  }
   const activeUpper = activeKey ? activeKey.toUpperCase() : null
 
   return (

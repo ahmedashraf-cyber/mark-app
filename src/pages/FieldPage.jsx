@@ -23,7 +23,7 @@ import { collection, doc, getDocs, getDocsFromServer, query, where, serverTimest
 import { setDoc, updateDoc, deleteDoc, writeBatch } from '../utils/guardedFirestore'
 import { setWriteReadOnly, isWriteReadOnly, ReadOnlyError } from '../utils/writeGuard'
 import { useAuth } from '../hooks/useAuth.jsx'
-import { runChain, teamDecision, receptionAllowed, validTypes, inheritedReceptionTeam } from '../utils/phaseChain'
+import { runChain, teamDecision, validTypes, inheritedReceptionTeam } from '../utils/phaseChain'
 import { findAtTime, pastCountAt, EVENT_HIGHLIGHT_TOLERANCE_S } from '../utils/eventHighlight'
 import PerfOverlay, { perfEnabled } from '../components/PerfOverlay'
 import { videoSrcFor } from '../utils/videoSrc'
@@ -31,7 +31,7 @@ import { createSource } from '../utils/comparisonSource'
 import ErrorTimeline from '../components/ErrorTimeline'
 import EventsSidebar from '../components/EventsSidebar'
 import TaggedEventsList from '../components/TaggedEventsList'
-import { downloadFieldCsv, syncSessionToSheet, findOwnHalfIn } from '../utils/fieldSheetSync'
+import { downloadFieldCsv, syncSessionToSheet, findOwnHalfIn, msToReadable } from '../utils/fieldSheetSync'
 import { findSavedHalves, describeSavedHalves, readComparedInfo, readScoreRuns, isComparedIn, readFingerprint, saveEditedHalf, SavedHalfError } from '../utils/savedHalfSheet'
 import { loadSavedHalfData, fetchTotalEvents } from '../utils/savedHalfStore'
 import { identityOf, canIdentify, matchOwner, MATCHED_BY_TEXT, UNIDENTIFIED_NOTICE } from '../utils/ownerMatch'
@@ -44,13 +44,19 @@ import { showToast } from '../utils/toast'
 import { FIELD_LS_KEY, FIELD_SHEET_ID, validateMatchId } from '../config/fieldConfig'
 import { importModelAnswers, isModelImportDone } from '../utils/importModelAnswers'
 import { useInternalUser } from '../hooks/useAdmin.js'
+// Tag's own definitions (v7.12.40): FIELD_EVENTS / EVENT_BY_ID / OPEN_STATE_PAIRS keep their old names here so the rest of this file reads as before,
+// but they are the TAG overlay: Shot body state Set/Prone/Moving, Shot (redirect), Goal keeper on G, and so on. Drill still reads the untouched ones.
 import {
-  FIELD_EVENTS, EVENT_BY_ID, EVENT_BY_KEY,
-  OPEN_STATE_PAIRS, TRANSPARENT_EVENT_IDS,
+  TAG_EVENTS as FIELD_EVENTS, TAG_EVENT_BY_ID as EVENT_BY_ID,
+  TAG_OPEN_STATE_PAIRS as OPEN_STATE_PAIRS, TRANSPARENT_EVENT_IDS,
   OPTIONS, PASS_TYPE_OPTIONS, inferPassType,
   POSSESSION_RULES, resolveTeam, applyFlip, getGroupOptions,
   needsExplicitTeam, teamNotMeaningful, getMiscommunicationTeam,
 } from '../utils/fieldExtras'
+import { normMode, keyMapFor, closePairsFor, isEventInMode, sidebarFor, MODE_PRESSURE_ROOM } from '../utils/tagModes'
+import { checkShotSequence, teamWord } from '../utils/shotSequence'
+import { receptionDecision } from '../utils/receptionRule'
+import { replayDelete, applyPatches } from '../utils/tagReplay'
 
 // ─── Session helpers ──────────────────────────────────────────────────────────
 function hashPath(p) {
@@ -108,9 +114,10 @@ function basename(p) { return p ? (p.split(/[\\/]/).pop()||p) : 'Untitled' }
  * group being edited right now.
  */
 // ─── Open-state helpers ───────────────────────────────────────────────────────
-function getCloseAction(openStates, key) {
-  // Returns the close pair if this key would close an open state
-  for (const pair of OPEN_STATE_PAIRS) {
+function getCloseAction(pairs, openStates, key) {
+  // Returns the close pair if this key would close an open state. `pairs` are the pairs of the CURRENT mode: an old open Pressure
+  // must not turn G (Goal keeper) into "close pressure" in the two modes that no longer offer Pressure.
+  for (const pair of pairs) {
     if (pair.closeKey === key && openStates[pair.openId]) return pair
   }
   return null
@@ -225,6 +232,12 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
   const [methodConfirmed, setMethodConfirmed] = useState(
     !!(initialSession?.collectionMethod && initialSession?.part))
   const allEvents = collectionMethod === 'all'
+  // The mode decides what Tag offers: its events, its key map (rebuilt whenever the mode changes: nothing from another mode stays bound) and
+  // its palette. An older session with no method, or one we do not know, is Not all events.
+  const mode = normMode(collectionMethod)
+  const tagKeyMap   = useMemo(() => keyMapFor(mode), [mode])
+  const closePairs  = useMemo(() => closePairsFor(mode), [mode])
+  const sidebarMode = useMemo(() => sidebarFor(mode), [mode])
   // Match ID is chosen on the start screen now, and checked against the model
   // answers before collection can begin.
   const [startMatchId, setStartMatchId] = useState(initialSession?.matchId ? String(initialSession.matchId) : '')
@@ -348,6 +361,8 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
   const [highlightNearest, setHighlightNearest] = useState(null)
   const [pastCount, setPastCount] = useState(0)
   const hlKeyRef = useRef(''), hlNearestRef = useRef(null), pastRef = useRef(0)
+  const highlightIdsRef = useRef([])      // the key handler (Delete) reads the highlighted ids at call time
+  highlightIdsRef.current = highlightIds
   const wasPlayingRef = useRef(false), resumeAfterSeekRef = useRef(false)
 
   // ── The phase chain (All events only) ────────────────────────────────────
@@ -420,6 +435,14 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
 
   // ── Flash ──────────────────────────────────────────────────────────────────
   const [flashEvent,  setFlashEvent]  = useState(null)
+  const [seqBlock,    setSeqBlock]    = useState(null)   // why a key was refused while a Shot is open (a banner: the message lists what IS allowed)
+  const seqBlockTimerRef = useRef(0)
+  // Delete (v7.12.40). The selected card, or the event under the playhead; a dialog ALWAYS asks first.
+  const [deleteAsk,   setDeleteAsk]   = useState(null)   // null | { step: 'choose' | 'confirm', list: [event], pick: 0 }
+  const selectedEventRef = useRef(null)                   // the card selected in the events list (it tells us through onSelectionChange)
+  const issuesRef = useRef(new Map())                     // event id -> problem a delete CREATED ("no opener", a sequence no longer allowed)
+  const [saveWarn,    setSaveWarn]    = useState(null)   // null | { issues } shown before Save when a delete left problems
+  const saveAckRef = useRef(false)
   const [flashError,  setFlashError]  = useState(null)  // blocked keypress message
 
   const [modelImportStatus, setModelImportStatus] = useState(null) // null | 'running' | 'done' | 'error'
@@ -490,6 +513,9 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
       // choice is stamped here — otherwise it would never reach the sheet.
       collectionMethod: collectionMethod || null,
       part: matchPart ? Number(matchPart) : null,
+      // Pressure room: the session covers exactly these two events. Comparison reads the model's scope_event_ids and leaves every other
+      // collector event out of scope (checked on the real engine before this was written); other modes keep writing nothing here.
+      ...(collectionMethod === 'pressure_room' ? { scopeEventIds: 'pressure_start|pressure_end' } : {}),
     }
     try { await setDoc(doc(db,'mark_field_sessions',sessionId),{...s,startedAt:serverTimestamp()}) }
     catch(e) { console.warn('[MARK Field] session create:',e) }
@@ -698,6 +724,12 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
     busyTimerRef.current = setTimeout(() => setFlashError(null), ms)
   }
   function flashBusy() { flashMsg('Still saving — that key was ignored', 1400) }
+  /** A key refused by the Shot rule: the message is long (it lists what is allowed), so it is a banner, not a chip. */
+  function flashBlock(text, ms = 9000) {
+    setSeqBlock(text)
+    if (seqBlockTimerRef.current) clearTimeout(seqBlockTimerRef.current)
+    seqBlockTimerRef.current = setTimeout(() => setSeqBlock(null), ms)
+  }
   function releaseLock(token) {
     if (!token || lockOwnerRef.current !== token) return
     lockOwnerRef.current = 0; commitLockRef.current = false; setSaveUi(null)
@@ -825,6 +857,18 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
     autoShotRef.current = false
     seededRef.current = ''
 
+    // The mode decides what exists: an event the mode does not offer never starts, whatever reached here (a key, a card, a stale call).
+    // (Re-tagging an older event is exempt: a half collected in another mode may still hold it.)
+    if (!editing && !isEventInMode(mode, eventDef.id)) return
+
+    // After a Shot (or a Shot (redirect)) only End shot / Block / Goal keeper / Shot (redirect) / Camera off-on / Half end are allowed, in BOTH
+    // collection methods; everything else is refused with a message that lists what is. Re-tagging an older event (Edit) is never refused.
+    // The teams of End shot, Shot (redirect) and Goal keeper are SET from the shot (seq.team), so a wrong team cannot be entered.
+    const openShotNow = openStatesRef.current.shot ? { team: openStatesRef.current.shot.team || null } : null
+    const seq = checkShotSequence({ open: openShotNow, eventId: eventDef.id, editing: !!editing, label: eventDef.label })
+    if (!seq.ok) { flashBlock(seq.message); return }
+    setSeqBlock(null)
+
     // All events never blocks a key. Both teams are collected, so an event that
     // looks out of place in the current phase is simply the OTHER team's — a
     // tackle while my team has the ball is the opponent's tackle. teamDecision
@@ -838,8 +882,9 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
     // no pass before it there is nothing for it to be the reception of, so the
     // key does nothing — confirmed. Not all events never reaches this check.
     // (Edit is exempt: the reception being re-tagged was allowed when it was made.)
+    //   A Reception may also follow a Block, but ONLY a deflected block of a Pass (never of a Shot): see receptionRule.js.
     if (allEvents && !editing && eventDef.id === 'reception' &&
-        !receptionAllowed(events.map(e => e.eventId))) return
+        !receptionDecision(events).allowed) return
     if (collStartRef.current===null) collStartRef.current=Date.now()
 
     // A second Stoppage while one is open would leave the first one never closed.
@@ -863,6 +908,8 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
     setGroupIndex(0)
     setCollectedGroups([])
     setCurrentSelections([])
+    // Shot (redirect): its type is automatic (SHOT_TYPE_REDIRECT, 'inferred') and is never asked
+    if (eventDef.autoType && !editing) { setPendingType({ ...eventDef.autoType }); setPendingTypeSource('inferred') }
 
     // No team is resolved from anything. It is cleared and then asked for.
     setPendingTeam(null)
@@ -924,6 +971,13 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
       commitEvent(eventDef, vt, autoPassType, [], autoPassType ? 'inferred' : null, null, team, source)
     }
 
+    // Camera off / Camera on belong to neither team: no question, no team, no team_source (they are shown in the Game lane)
+    if (eventDef.noTeam) { proceed(null, null); return }
+
+    // After a Shot the team is SET, not asked (see shotSequence.js): End shot / Shot (redirect) take the shot's team ('inherited'),
+    // Goal keeper takes the other team ('inferred'). Block still asks. An unknown shot team (an old saved half) asks, unconstrained.
+    if (!editing && seq.team && !seq.team.ask && seq.team.value) { proceed(seq.team.value, seq.team.source); return }
+
     // End stoppage closes the Stoppage that opened it, so it takes that Stoppage's team through
     // the pair_id — in BOTH collection methods, because the button is new in both. With no
     // stoppage open there is nothing to inherit from, so it falls through and asks 1/2.
@@ -935,6 +989,11 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
     // All events: the phase decides whether the team is inferred or asked.
     // Not all events skips this and always asks, exactly as before.
     if (allEvents && eventDef.id !== 'half_start') {
+      // A Reception after a deflected Block of a Pass is the PASSER'S team (never the blocker's), set, not asked ('inferred')
+      if (eventDef.id === 'reception' && !editing) {
+        const d = receptionDecision(events)
+        if (d.viaBlock && d.team) { proceed(d.team, 'inferred'); return }
+      }
       // End shot and Pressure end belong to the event that opened them: the
       // pair_id is a hard link, so the team is inherited, never guessed or asked.
       // No open shot / pressure to inherit from → fall through and ask.
@@ -1185,9 +1244,15 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
         setOpenStates({})
       }
 
+      // What this event closes. End shot / Pressure end / End stoppage close theirs by definition. A Block or a Goal keeper closes the open Shot
+      // when there is one (the sequence rule only lets them through then); re-tagging an older event never closes anything.
+      const editingNow = !!editingRef.current
+      const closesId = realDef.closesEventId
+        || ((!forceClose && !editingNow && (realDef.id === 'block' || realDef.id === 'goal_keeper') && openPairsRef.current.shot) ? 'shot' : null)
+
       // If this closes an open state, remove it
-      if (realDef.closesEventId) {
-        setOpenStates(prev => { const n={...prev}; delete n[realDef.closesEventId]; return n })
+      if (closesId) {
+        setOpenStates(prev => { const n={...prev}; delete n[closesId]; return n })
       }
       // If this opens a state, register it
       if (realDef.openState) {
@@ -1209,29 +1274,41 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
       let durationMs = null
       const id = `field_${Date.now()}_${Math.random().toString(36).slice(2,7)}`
 
+      let memberIds = null   // the rows of the pair when this event closes it (they all take the final status)
       if (realDef.openState) {
         // Opening event: generate pair_id using session slice + event_seq
         pairId = `${session.sessionId.slice(0,8)}_${eventSeq}`
         pairStatus = 'incomplete'  // marked complete when close event is committed
-        openPairsRef.current[realDef.id] = { pairId, openVideoTimeMs: videoTimeMs, eventSeq, docId: id }
+        openPairsRef.current[realDef.id] = { pairId, openVideoTimeMs: videoTimeMs, eventSeq, docId: id, memberIds: [id] }
       }
 
-      if (realDef.closesEventId) {
+      // ONE pair per shot sequence: a Shot (redirect) joins the open Shot's pair (same pair_id; not an opener, not a closer)
+      if (realDef.id === 'shot_redirect' && !editingNow && openPairsRef.current.shot) {
+        const op = openPairsRef.current.shot
+        pairId = op.pairId
+        pairStatus = 'incomplete'
+        op.memberIds = [...(op.memberIds || [op.docId]), id]
+      }
+
+      if (closesId) {
         // Closing event: inherit pair_id from the open event
-        const openPair = openPairsRef.current[realDef.closesEventId]
+        const openPair = openPairsRef.current[closesId]
         if (openPair) {
           pairId = openPair.pairId
-          durationMs = videoTimeMs - openPair.openVideoTimeMs  // integer arithmetic
+          durationMs = videoTimeMs - openPair.openVideoTimeMs  // integer arithmetic, from the FIRST row of the pair
           pairStatus = forceClose ? 'incomplete' : 'complete'
-          // Mark the open event's pair as complete in Firestore (best-effort). The
-          // opener may itself still be in flight, so wait for its write first.
-          if (!forceClose && openPair.docId) {
-            const opener = openPair.docId
-            Promise.resolve(pendingWritesRef.current.get(opener)).catch(() => {})
-              .then(() => updateDoc(doc(db, EVENTS_COL, opener), { pair_status: 'complete' }))
-              .catch(() => {})
+          memberIds = openPair.memberIds || (openPair.docId ? [openPair.docId] : [])
+          // Every row of the pair is complete now. In Firestore (best effort; each one after its own write, which may still be in flight)
+          // AND, below, in the list the Sheet is written from: only the Firestore copy used to be updated, so the exported Shot row stayed
+          // "incomplete" even when it had been closed (164 of 192 in the real export).
+          if (!forceClose) {
+            memberIds.forEach(mid => {
+              Promise.resolve(pendingWritesRef.current.get(mid)).catch(() => {})
+                .then(() => updateDoc(doc(db, EVENTS_COL, mid), { pair_status: 'complete' }))
+                .catch(() => {})
+            })
           }
-          delete openPairsRef.current[realDef.closesEventId]
+          delete openPairsRef.current[closesId]
         }
       }
 
@@ -1254,8 +1331,8 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
         pair_id:     pairId     || null,
         pair_status: pairStatus || null,
         duration_ms: durationMs !== null ? durationMs : null,
-        // close event marker (used by serialiser)
-        closesEventId: realDef.closesEventId || null,
+        // close event marker (used by serialiser). Also set on a Block / Goal keeper that closed a Shot.
+        closesEventId: closesId || null,
         source:'field', mode:'field',
         collectorId:profile.uid, collectorEmail:profile.email,
         timestamp:Date.now(),
@@ -1291,8 +1368,9 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
       }
 
       // ── The event appears NOW, marked pending ───────────────────────────
-      setEvents(prev => [...prev, { ...ev, _status: 'pending' }].sort(byTime))
-      eventsRef.current = [...eventsRef.current, { ...ev, _status: 'pending' }].sort(byTime)
+      const finishPair = list => (memberIds && !forceClose) ? list.map(e => memberIds.includes(e.id) ? { ...e, pair_status: 'complete' } : e) : list
+      setEvents(prev => finishPair([...prev, { ...ev, _status: 'pending' }]).sort(byTime))
+      eventsRef.current = finishPair([...eventsRef.current, { ...ev, _status: 'pending' }]).sort(byTime)
 
       // An Edit replaces its original: the original stays in Firestore until the
       // replacement is confirmed saved (writeEvent deletes it then), so nothing
@@ -1392,8 +1470,35 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
     startCapture(def, vt, undefined, { editing: ev })
   }
 
-  async function deleteEvent(ev) {
+  // A delete from the events list (its Delete button) and the Delete key go through the SAME dialog and the SAME replay.
+  function deleteEvent(ev) {
+    if (!ev || readOnlyRef.current) return
+    setDeleteAsk({ step: 'confirm', list: [ev], pick: 0 })
+  }
+  /** The Delete KEY: the card selected in the list if there is one, otherwise the event(s) at the playhead. Several at the playhead: a chooser, never a guess. */
+  function requestDeleteFromKey() {
+    if (readOnlyRef.current || captureStep !== 'idle' || showDoneModal || showClearModal || !videoLoaded) return
+    const cur = id => eventsRef.current.find(e => e.id === id)
+    const sel = selectedEventRef.current ? cur(selectedEventRef.current.id) : null
+    if (sel) { setDeleteAsk({ step: 'confirm', list: [sel], pick: 0 }); return }
+    const hot = (highlightIdsRef.current || []).map(cur).filter(Boolean)
+    if (!hot.length) { flashMsg('Nothing to delete: select an event in the list, or move the video to it', 2400); return }
+    setDeleteAsk({ step: hot.length > 1 ? 'choose' : 'confirm', list: hot, pick: 0 })
+  }
+  function confirmDelete() {
+    const d = deleteAsk; if (!d) return
+    const ev = d.list[d.pick]; setDeleteAsk(null)
+    if (ev) performDelete(ev)
+  }
+
+  /**
+   * Delete ONE event, by itself (never its pair), then REPLAY the rest through the collection rules (tagReplay.js): open states, pair ids and
+   * status, teams the app chose, inferred pass types, and the rules about what may follow a Shot. Only what the delete changed is written. An
+   * orphan (an End shot whose Shot was deleted) is kept and marked "no opener"; an event that is no longer allowed where it sits is kept and warned.
+   */
+  async function performDelete(ev) {
     if (readOnlyRef.current) return
+    if (selectedEventRef.current?.id === ev.id) selectedEventRef.current = null
     try {
       // A write that has not been confirmed would land AFTER the delete and bring
       // the event back. Wait for it — but not forever when offline: then it is
@@ -1404,12 +1509,28 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
         if (!settled) deletedWhilePendingRef.current.add(ev.id)
       }
       await deleteEventDocs(ev.id)
-      setEvents(prev=>prev.filter(e=>e.id!==ev.id))
+      const res = replayDelete(eventsRef.current, ev.id, { mode, sessionId: session.sessionId, part: chainPart })
+      const problems = issuesRef.current
+      problems.delete(ev.id); res.resolved.forEach(i => problems.delete(i.id)); res.issues.forEach(i => problems.set(i.id, i))
+      const next = applyPatches(res.remaining, res.patches).map(e => {
+        const p = problems.get(e.id)
+        if (p) return { ...e, _issue: p }
+        if (e._issue) { const { _issue, ...rest } = e; return rest }
+        return e
+      })
+      setEvents(next); eventsRef.current = next
+      setOpenStates(res.openStates); openStatesRef.current = res.openStates; openPairsRef.current = res.openPairs
+      eventSeqRef.current = Math.max(eventSeqRef.current, res.nextSeq)      // the counter never goes back: a new event never reuses a number
+      Object.entries(res.patches).forEach(([pid, p]) => {
+        Promise.resolve(pendingWritesRef.current.get(pid)).catch(() => {})
+          .then(() => updateDoc(doc(db, EVENTS_COL, pid), p))
+          .catch(e => console.warn('[MARK Field] replay write:', e?.message || e))
+      })
       const cur = sessionRef.current || session
       const t=Math.max(0,(cur?.totalEvents||1)-1)
       const u={...cur,totalEvents:t}; sessionRef.current=u; setSession(u); saveLocalSession(u)
       updateDoc(doc(db,'mark_field_sessions',session?.sessionId),{totalEvents:t}).catch(()=>{})
-    } catch(e) { console.warn('[MARK Field] delete:',e) }
+    } catch(e) { console.warn('[MARK Field] delete:',e); showToast(`Could not delete the event: ${e?.message || e}`, 'error') }
   }
 
   // ── Clear all events ───────────────────────────────────────────────────────
@@ -1435,7 +1556,7 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
       // Firestore is clear — now, and only now, local state.
       abandonCapture()
       setEvents([]); eventsRef.current = []
-      setOpenStates({}); openPairsRef.current = {}; eventSeqRef.current = 0
+      setOpenStates({}); openPairsRef.current = {}; eventSeqRef.current = 0; issuesRef.current = new Map(); selectedEventRef.current = null
       possessionRef.current = { team: null, certain: false }; setPossession({ team: null, certain: false })
       hlKeyRef.current = ''; hlNearestRef.current = null; pastRef.current = 0
       setHighlightIds([]); setHighlightNearest(null); setPastCount(0)
@@ -1508,6 +1629,22 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
       // Clear-all dialog open: nothing but Esc does anything. Enter is the key
       // used constantly during collection and must NEVER confirm a wipe.
       if (showClearModal) { if (key==='Escape') setShowClearModal(false); return }
+
+      // Save-with-problems dialog: buttons only (it must never be answered by a stray key); Esc goes back.
+      if (saveWarn) { if (key==='Escape') setSaveWarn(null); return }
+
+      // Delete dialog: Enter confirms / continues, Esc cancels, ↑ ↓ or 1-9 choose between several events.
+      if (deleteAsk) {
+        e.preventDefault()
+        if (key==='Escape') { setDeleteAsk(null); return }
+        if (deleteAsk.step==='choose') {
+          if (key==='ArrowDown') setDeleteAsk(d => ({ ...d, pick: Math.min(d.list.length-1, d.pick+1) }))
+          else if (key==='ArrowUp') setDeleteAsk(d => ({ ...d, pick: Math.max(0, d.pick-1) }))
+          else if (/^[1-9]$/.test(key) && Number(key) <= deleteAsk.list.length) setDeleteAsk(d => ({ ...d, pick: Number(key)-1 }))
+          else if (key==='Enter') setDeleteAsk(d => ({ ...d, step: 'confirm' }))
+        } else if (key==='Enter') confirmDelete()
+        return
+      }
 
       // ── Type confirm step ────────────────────────────────────────────────
       if (captureStep==='type_confirm') {
@@ -1601,8 +1738,15 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
       if (key==='Escape') { setShowDoneModal(false); return }
       if (readOnlyRef.current) return        // view mode: playback keys above, nothing below (no event hotkeys, no team prompts)
 
+      // Delete: the selected card, or the event at the playhead. Never while typing in a box, and never in the middle of tagging an event.
+      if (key==='Delete') {
+        const t = e.target, typing = t && (t.tagName==='INPUT' || t.tagName==='TEXTAREA' || t.tagName==='SELECT' || t.isContentEditable)
+        if (typing) return
+        e.preventDefault(); requestDeleteFromKey(); return
+      }
+
       // Check if this key closes an open state
-      const closePair = getCloseAction(openStates, upper)||getCloseAction(openStates, key)
+      const closePair = getCloseAction(closePairs, openStates, upper)||getCloseAction(closePairs, openStates, key)
       if (closePair) {
         e.preventDefault()
         const closeEventDef = EVENT_BY_ID[closePair.closeId]
@@ -1612,13 +1756,13 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
       }
 
       // Find event(s) for this key
-      const candidates = EVENT_BY_KEY[upper] || []
+      const candidates = tagKeyMap[upper] || []     // THIS mode's keys only
       if (candidates.length === 0) return
       e.preventDefault()
 
-      // Pressure toggle: G → if pressure open, close it; else open
+      // Pressure toggle (Pressure room only): G → if pressure open, close it; else open
       const pressurePair = OPEN_STATE_PAIRS.find(p=>p.closeKey===upper&&p.openId==='pressure_start')
-      if (pressurePair && upper==='G') {
+      if (mode === MODE_PRESSURE_ROOM && pressurePair && upper==='G') {
         if (openStates['pressure_start']) {
           const closeEv = EVENT_BY_ID['pressure_end']
           setActiveKey(upper); setTimeout(()=>setActiveKey(null),600)
@@ -1640,7 +1784,9 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
     return ()=>window.removeEventListener('keydown',onKey)
   }, [videoLoaded,showDoneModal,captureStep,groupIndex,groupChain,currentSelections,
       collectedGroups,pendingEvent,pendingType,pendingTypeSource,openStates,session,videoPath,events,
-      pendingTeam,pendingTeamSource,allowedPassTypes,showClearModal])
+      pendingTeam,pendingTeamSource,allowedPassTypes,showClearModal,
+      // the mode's key map, and the dialogs the handler answers: re-registered whenever any of them changes, so no stale binding survives
+      collectionMethod,tagKeyMap,closePairs,deleteAsk,saveWarn])
 
   // Playback clock: while playing, keep the display, the dimming and the highlight in
   // step with the video — at most 10 times a second, and committing state only when
@@ -1696,6 +1842,7 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
   handlersRef.current = { edit: editEvent, del: deleteEvent, seek: seekTo, retry: retryOne, endStoppage: clickEndStoppage }
   const onEditStable   = useCallback(ev => handlersRef.current.edit(ev), [])
   const onDeleteStable = useCallback(ev => handlersRef.current.del(ev), [])
+  const onSelectStable = useCallback(t => { selectedEventRef.current = t }, [])
   const onSeekStable   = useCallback(t  => handlersRef.current.seek(t), [])
   const onRetryStable  = useCallback(ev => handlersRef.current.retry(ev), [])
   const onEndStoppage  = useCallback(() => handlersRef.current.endStoppage(), [])
@@ -1742,6 +1889,9 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
       return
     }
     setSaveMatchError('')
+    // Problems a delete left behind ("no opener", an event no longer allowed where it sits): warn and ask, never block. One acknowledgement per Save.
+    if (issuesRef.current.size && !saveAckRef.current) { setSaveWarn({ issues: [...issuesRef.current.values()] }); return }
+    saveAckRef.current = false
     setSubmitting(true)
     setSaveResult(null)
 
@@ -1966,16 +2116,22 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
             Follow your trainer&rsquo;s instructions.
           </div>
           <div style={{ display:'grid', gap:10, marginBottom:20 }}>
-            <button style={opt(collectionMethod === 'partial')} onClick={() => pick('partial')}>
+            <button data-testid="method-partial" style={opt(collectionMethod === 'partial')} onClick={() => pick('partial')}>
               <div style={{ fontSize:13, fontWeight:700 }}>Not all events</div>
               <div style={{ fontSize:11, color:'var(--t-3)', marginTop:3 }}>
                 Tag only the events your trainer asked for. Every event asks Home or Away.
               </div>
             </button>
-            <button style={opt(collectionMethod === 'all')} onClick={() => pick('all')}>
+            <button data-testid="method-all" style={opt(collectionMethod === 'all')} onClick={() => pick('all')}>
               <div style={{ fontSize:13, fontWeight:700 }}>All events</div>
               <div style={{ fontSize:11, color:'var(--t-3)', marginTop:3 }}>
                 Tag every event in the half, in order.
+              </div>
+            </button>
+            <button data-testid="method-pressure-room" style={opt(collectionMethod === 'pressure_room')} onClick={() => pick('pressure_room')}>
+              <div style={{ fontSize:13, fontWeight:700 }}>Pressure room</div>
+              <div style={{ fontSize:11, color:'var(--t-3)', marginTop:3 }}>
+                Tag only Pressure start / Pressure end (G), plus Half start and Half end. Every event asks Home or Away.
               </div>
             </button>
           </div>
@@ -2116,7 +2272,7 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
                     if (modelExists) {
                       setSaveHomeTeam(modelCheck.home || ''); setSaveAwayTeam(modelCheck.away || '')
                     }
-                    setSession(s => s ? { ...s, collectionMethod, part: Number(matchPart),
+                    setSession(s => s ? { ...s, collectionMethod, part: Number(matchPart), ...(collectionMethod === 'pressure_room' ? { scopeEventIds: 'pressure_start|pressure_end' } : {}),
                       matchId: startMatchId.trim(),
                       modelCheckUnverified: modelCheck.state === 'error' } : s)
                     setMethodConfirmed(true)
@@ -2145,7 +2301,9 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
           <div key={p.openId} style={{display:'flex',alignItems:'center',gap:6,background:'rgba(232,89,12,0.12)',border:'1px solid rgba(232,89,12,0.3)',borderRadius:6,padding:'2px 8px'}}>
             <div style={{width:6,height:6,borderRadius:'50%',background:'#E8590C'}}/>
             <span style={{fontSize:10,fontWeight:700,color:'#E8590C'}}>{EVENT_BY_ID[p.openId]?.label}</span>
-            {p.closeKey&&<span style={{fontSize:9,color:'var(--t-3)'}}>→ {p.closeKey} to end</span>}
+            {p.openId==='shot'
+              ? <span data-testid="shot-open-hint" style={{fontSize:9,color:'var(--t-3)'}}>→ S, B or G to close · Z redirect</span>
+              : p.closeKey&&<span style={{fontSize:9,color:'var(--t-3)'}}>→ {p.closeKey} to end</span>}
           </div>
         ))}
 
@@ -2250,9 +2408,13 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
         </div>
       )}
 
+      {/* A key refused while a Shot is open: the message lists exactly what is allowed next */}
+      {seqBlock && <div data-testid="sequence-block" role="alert" style={{flexShrink:0,background:'rgba(255,69,58,0.12)',borderBottom:'1px solid rgba(255,69,58,0.35)',color:'#FF453A',fontSize:12,fontWeight:700,padding:'7px 16px',lineHeight:1.45}}>⚠ {seqBlock}</div>}
+
       {/* ── Main ── */}
       <div style={{flex:1,display:'flex',overflow:'hidden',position:'relative'}}>
-        <EventsSidebar side="left"  readOnly={readOnly} activeKey={activeKey} onMouseEvent={onMouseEvent} insertAfter={endStoppageSlot}/>
+        <EventsSidebar side="left"  readOnly={readOnly} activeKey={activeKey} onMouseEvent={onMouseEvent} tagMode={sidebarMode}
+          insertAfter={mode === MODE_PRESSURE_ROOM ? undefined : endStoppageSlot}/>
 
         {/* Video */}
         <div style={{flex:1,position:'relative',background:'#000',display:'flex',alignItems:'center',justifyContent:'center'}}>
@@ -2308,8 +2470,8 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
         </div>
 
         {/* Right sidebar — unknown_pass_end injected via extraItems into the scroll container */}
-        <EventsSidebar side="right" readOnly={readOnly} activeKey={activeKey} onMouseEvent={onMouseEvent}
-          extraItems={
+        <EventsSidebar side="right" readOnly={readOnly} activeKey={activeKey} onMouseEvent={onMouseEvent} tagMode={sidebarMode}
+          extraItems={mode === MODE_PRESSURE_ROOM ? null : (
             <div key="unknown_pass_end" data-testid="unknown-pass-end" aria-disabled={readOnly}
               title={readOnly ? MSG.VIEW_ONLY_TIP : undefined}
               onClick={() => {
@@ -2332,7 +2494,7 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
                 click
               </span>
             </div>
-          }
+          )}
         />
 
         {/* ── Capture panel ── */}
@@ -2483,7 +2645,7 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
       {/* ── Events list ── */}
       <TaggedEventsList tags={events} videoDuration={duration}
         matchName="Home vs Away" onEdit={onEditStable} onDelete={onDeleteStable} onSeek={onSeekStable} onRetry={readOnly ? null : onRetryStable} readOnly={readOnly}
-        highlightIds={highlightIds} highlightNearestId={highlightNearest} pastCount={pastCount}/>
+        highlightIds={highlightIds} highlightNearestId={highlightNearest} pastCount={pastCount} onSelectionChange={onSelectStable}/>
 
       {perfEnabled() && <PerfOverlay videoRef={videoRef} renderCountRef={renderCountRef} eventCount={events.length}/>}
 
@@ -2509,6 +2671,70 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
                 style={{flex:1,padding:'10px 0',fontSize:13,fontWeight:700,background:'rgba(255,69,58,0.15)',border:'1px solid rgba(255,69,58,0.5)',borderRadius:8,color:'#FF453A',cursor:clearing?'wait':'pointer'}}>
                 {clearing?'Deleting…':`Delete all ${events.length} events`}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Delete one event: always asks. Enter / the button confirms, Esc / Cancel does not. ── */}
+      {deleteAsk && (() => {
+        const lab = e => `${e.eventLabel || e.eventId} · ${e.team ? teamWord(e.team) : 'no team'} · ${msToReadable(e.video_time_ms ?? Math.round((e.videoTimeSec || 0) * 1000))}`
+        const ev = deleteAsk.list[deleteAsk.pick]
+        return (
+          <div data-testid="delete-modal" role="dialog" style={{position:'fixed',inset:0,zIndex:1150,background:'rgba(0,0,0,0.78)',backdropFilter:'blur(3px)',display:'flex',alignItems:'center',justifyContent:'center'}}>
+            <div className="card slide-up" style={{width:460,padding:24}}>
+              {deleteAsk.step === 'choose' ? (
+                <>
+                  <div data-testid="delete-choose-title" style={{fontFamily:'Inter',fontWeight:800,fontSize:16,color:'var(--t-1)',marginBottom:6}}>Several events are at this moment</div>
+                  <div style={{fontSize:12,color:'var(--t-3)',marginBottom:12}}>Which one do you want to delete? Choose with ↑ ↓ or 1-9, then press Enter.</div>
+                  <div style={{display:'flex',flexDirection:'column',gap:6,marginBottom:16,maxHeight:260,overflowY:'auto'}}>
+                    {deleteAsk.list.map((e, i) => (
+                      <button key={e.id} data-testid="delete-choose-item" data-picked={i === deleteAsk.pick ? '1' : undefined}
+                        onClick={() => setDeleteAsk(d => ({ ...d, pick: i }))}
+                        style={{textAlign:'left',padding:'8px 12px',borderRadius:8,cursor:'pointer',fontSize:12,color:'var(--t-1)',
+                          background: i === deleteAsk.pick ? 'rgba(232,89,12,0.14)' : 'var(--bg-3)',
+                          border: `1px solid ${i === deleteAsk.pick ? 'var(--p2)' : 'var(--b-1)'}`}}>{i + 1}. {lab(e)}</button>
+                    ))}
+                  </div>
+                  <div style={{display:'flex',gap:10}}>
+                    <button data-testid="delete-cancel" onClick={() => setDeleteAsk(null)} style={{flex:1,padding:'9px 0',fontSize:13,background:'var(--bg-3)',border:'1px solid var(--b-1)',borderRadius:8,color:'var(--t-1)',cursor:'pointer'}}>Cancel (Esc)</button>
+                    <button data-testid="delete-continue" onClick={() => setDeleteAsk(d => ({ ...d, step: 'confirm' }))} style={{flex:1,padding:'9px 0',fontSize:13,fontWeight:700,background:'rgba(232,89,12,0.15)',border:'1px solid rgba(232,89,12,0.5)',borderRadius:8,color:'var(--p2)',cursor:'pointer'}}>Continue (Enter)</button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div data-testid="delete-title" style={{fontFamily:'Inter',fontWeight:800,fontSize:16,color:'var(--t-1)',marginBottom:8}}>Delete this event?</div>
+                  <div data-testid="delete-what" style={{fontSize:14,fontWeight:700,color:'var(--t-1)',marginBottom:6}}>{ev ? lab(ev) : ''}</div>
+                  <div style={{fontSize:12,color:'var(--t-3)',marginBottom:18,lineHeight:1.5}}>Only this event is deleted, nothing paired with it. The rest of the half is checked again afterwards; anything left without its partner is marked, never deleted.</div>
+                  <div style={{display:'flex',gap:10}}>
+                    <button data-testid="delete-cancel" onClick={() => setDeleteAsk(null)} style={{flex:1,padding:'9px 0',fontSize:13,background:'var(--bg-3)',border:'1px solid var(--b-1)',borderRadius:8,color:'var(--t-1)',cursor:'pointer'}}>Cancel (Esc)</button>
+                    <button data-testid="delete-confirm" onClick={confirmDelete} style={{flex:1,padding:'9px 0',fontSize:13,fontWeight:700,background:'rgba(255,69,58,0.15)',border:'1px solid rgba(255,69,58,0.5)',borderRadius:8,color:'#FF453A',cursor:'pointer'}}>Delete (Enter)</button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        )
+      })()}
+
+      {/* ── Save with problems left by a delete: warn and ask, never block ── */}
+      {saveWarn && (
+        <div data-testid="save-warn-modal" role="dialog" style={{position:'fixed',inset:0,zIndex:1200,background:'rgba(0,0,0,0.85)',backdropFilter:'blur(4px)',display:'flex',alignItems:'center',justifyContent:'center'}}>
+          <div className="card slide-up" style={{width:520,padding:26}}>
+            <div style={{fontFamily:'Inter',fontWeight:800,fontSize:17,color:'var(--t-1)',marginBottom:8}}>Some events were left with a problem</div>
+            <div style={{fontSize:12,color:'var(--t-3)',marginBottom:12,lineHeight:1.5}}>A delete left these events without their partner, or where they are no longer allowed. They have not been changed. You can save as it is, or go back and fix them.</div>
+            <div style={{display:'flex',flexDirection:'column',gap:6,marginBottom:18,maxHeight:240,overflowY:'auto'}}>
+              {saveWarn.issues.map(i => {
+                const e = events.find(x => x.id === i.id)
+                return <div key={i.id + i.kind} data-testid="save-warn-item" style={{fontSize:12,color:'var(--t-1)',background:'rgba(255,69,58,0.08)',border:'1px solid rgba(255,69,58,0.3)',borderRadius:8,padding:'7px 10px'}}>
+                  <b>{e ? `${e.eventLabel || e.eventId} · ${msToReadable(e.video_time_ms ?? Math.round((e.videoTimeSec || 0) * 1000))}` : i.eventId}</b>: {i.message}</div>
+              })}
+            </div>
+            <div style={{display:'flex',gap:10}}>
+              <button data-testid="save-warn-back" autoFocus onClick={() => setSaveWarn(null)} style={{flex:1,padding:'10px 0',fontSize:13,background:'var(--bg-3)',border:'1px solid var(--b-1)',borderRadius:8,color:'var(--t-1)',cursor:'pointer'}}>Go back</button>
+              <button data-testid="save-warn-anyway" onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') e.preventDefault() }}
+                onClick={e => { if (e.detail === 0) return; saveAckRef.current = true; setSaveWarn(null); handleSaveToSheet() }}
+                style={{flex:1,padding:'10px 0',fontSize:13,fontWeight:700,background:'rgba(255,159,10,0.15)',border:'1px solid rgba(255,159,10,0.5)',borderRadius:8,color:'#FF9F0A',cursor:'pointer'}}>Save anyway</button>
             </div>
           </div>
         </div>

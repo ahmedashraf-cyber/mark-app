@@ -16,8 +16,10 @@
  * modelAnswers.js for what that costs.
  */
 import { useState, useEffect, useMemo } from 'react'
+// The Tag definitions (v7.12.40), the same ones FieldPage collects with: new models are collected with Shot (redirect), Set/Prone/Moving and the rest,
+// so the editor must offer them. A saved code that is no longer offered is SHOWN read-only as "(legacy)" and kept on re-save (optionsWithLegacy).
 import {
-  FIELD_EVENTS, EVENT_BY_ID, groupsForEvent, getGroupOptions,
+  TAG_EVENTS as FIELD_EVENTS, TAG_EVENT_BY_ID as EVENT_BY_ID, tagGroupsForEvent as groupsForEvent, getGroupOptions, optionsWithLegacy,
 } from '../utils/fieldExtras'
 import { loadModelList, loadModelEvents, saveModelAnswer } from '../utils/modelAnswers'
 import { capabilities } from '../hooks/useAdmin'
@@ -434,7 +436,7 @@ function EventForm({ initial, onCancel, onSave, sessionId }) {
                     })}
                     style={{ ...inputStyle, width:'100%', cursor:'pointer' }}>
                     <option value="">—</option>
-                    {opts.map(o => (
+                    {optionsWithLegacy(opts, attrs[g.id]).map(o => (
                       <option key={o.code} value={o.code}>{o.label || o.code}</option>
                     ))}
                   </select>

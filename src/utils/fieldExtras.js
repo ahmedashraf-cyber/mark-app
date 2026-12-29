@@ -1368,9 +1368,13 @@ export function legacyLabel(code) {
  * is SHOWN, and a re-save keeps it. `saved` is the code (or pipe-joined codes) currently stored. Pure.
  */
 export function optionsWithLegacy(opts, saved) {
-  const have = new Set((opts || []).map(o => o.code))
-  const extra = String(saved ?? '').split('|').map(s => s.trim()).filter(Boolean)
-    .filter(c => !have.has(c))
-    .map(c => ({ code: c, label: `${legacyLabel(c)} (legacy)`, legacy: true }))
-  return [...(opts || []), ...extra]
+  const list = opts || []
+  const have = new Set(list.map(o => o.code))
+  const value = String(saved ?? '').trim()
+  if (!value || have.has(value)) return list
+  const parts = value.split('|').map(s => s.trim()).filter(Boolean)
+  const label = o => (list.find(x => x.code === o)?.label) || legacyLabel(o)
+  // A cell holding several codes (a multi-select group) is shown as ONE read-only entry, "A + B"; "(legacy)" only when a part is no longer offered.
+  const anyLegacy = parts.some(c => !have.has(c))
+  return [...list, { code: value, label: `${parts.map(label).join(' + ')}${anyLegacy ? ' (legacy)' : ''}`, legacy: anyLegacy, readOnly: true }]
 }

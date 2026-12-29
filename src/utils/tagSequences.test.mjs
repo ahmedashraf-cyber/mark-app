@@ -1,5 +1,5 @@
 // The per-mode tables and key maps, the post-shot sequence rule (7c) and the Reception rule. Pure; synthetic fixtures.
-import { TAG_EVENTS, TAG_EVENT_BY_ID, EVENT_BY_ID, FIELD_EVENTS } from './fieldExtras.js'
+import { TAG_EVENTS, TAG_EVENT_BY_ID, EVENT_BY_ID, FIELD_EVENTS, optionsWithLegacy, legacyLabel, tagGroupsForEvent, getGroupOptions } from './fieldExtras.js'
 import { normMode, keyMapFor, keyCollisions, keyOf, closePairsFor, isEventInMode, sidebarFor, offeredAfterShot, TAG_MODE_IDS, MODE_LABEL } from './tagModes.js'
 import { checkShotSequence, allowedNextText, NO_OPEN_SHOT_MESSAGE } from './shotSequence.js'
 import { receptionDecision } from './receptionRule.js'
@@ -80,6 +80,23 @@ ok('Reception → Block(Deflection) → Reception: BLOCKED (the Block is not a b
 ok('a Block alone, a Reception first, a Card after a Pass: all BLOCKED', !receptionDecision([E('block', 'away', DEFL)]).allowed && !receptionDecision([]).allowed && !receptionDecision([E('pass', 'home'), E('card', 'home')]).allowed)
 ok('a passer with no team gives allowed with no team (the page then asks, never guesses)', J(receptionDecision([E('pass', null), E('block', 'away', DEFL)])) === J({ allowed: true, viaBlock: true, team: null }))
 ok('junk input never throws', J(receptionDecision(null)) === J({ allowed: false, viaBlock: false, team: null }) && !receptionDecision([null, {}, { eventId: 5 }]).allowed)
+
+
+console.log('\nlegacy codes stay readable (Tag Editor, old sessions)')
+{
+  const g = tagGroupsForEvent('shot', ['BODY_RIGHT_FOOT']).find(x => x.id === 'gk_body_state')
+  const offered = getGroupOptions(g, [], [])
+  ok('the Shot now offers Set / Prone / Moving, with keys 1 2 3', offered.map(o => o.label).join() === 'Set,Prone,Moving' && offered.map(o => o.toggleKey).join() === '1,2,3')
+  const shown = optionsWithLegacy(offered, 'GK_BODY_STANDING')
+  ok('a saved "Standing" is SHOWN as "Standing (legacy)", selected, and the offered ones are still there', shown.length === 4 && shown[3].code === 'GK_BODY_STANDING' && shown[3].label === 'Standing (legacy)' && shown[3].legacy)
+  ok('a saved code that IS offered adds nothing; nothing saved adds nothing', optionsWithLegacy(offered, 'GK_STANCE_SET').length === 3 && optionsWithLegacy(offered, '').length === 3 && optionsWithLegacy(offered, null).length === 3)
+  ok('End shot "Redirect", Goal keeper "Save (Success / SE)" and "Diving" all have readable labels', legacyLabel('END_SHOT_REDIRECT') === 'Redirect' && legacyLabel('GK_TYPE_SAVE_SUCCESS') === 'Save (Success / SE)' && legacyLabel('GK_BODY_DIVING') === 'Diving')
+  ok('a code nobody knows shows as itself (never a blank, never a crash)', legacyLabel('SOMETHING_NEW') === 'SOMETHING_NEW' && optionsWithLegacy(offered, 'SOMETHING_NEW')[3].label === 'SOMETHING_NEW (legacy)')
+  const multi = optionsWithLegacy([{ code: 'EXTRA_AERIAL_WON', label: 'Aerial won' }, { code: 'EXTRA_THROUGH_BALL', label: 'Through ball' }], 'EXTRA_AERIAL_WON|EXTRA_THROUGH_BALL')
+  ok('a multi-select cell is ONE read-only entry "A + B", and it is not called legacy when every part is still offered', multi.length === 3 && multi[2].label === 'Aerial won + Through ball' && !multi[2].legacy)
+  ok('the Tag Editor groups come from the Tag definitions: Shot (redirect) has a chain, End shot has no Redirect', tagGroupsForEvent('shot_redirect', ['BODY_HEAD']).map(x => x.id).join() === 'body_part,extras,technique,gk_body_state' && tagGroupsForEvent('end_shot').find(x => x.id === 'outcome').options.length === 3)
+  ok('every Tag event that has groups resolves a chain without throwing (no unknown event, no empty variant)', TAG_EVENTS.every(e => { try { return Array.isArray(tagGroupsForEvent(e.id)) } catch { return false } }))
+}
 
 console.log(`\n${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)
