@@ -65,7 +65,7 @@ function Cell({ col, row, badgeIn, onBadge, expanded }) {
     case 'match': return <span style={mono}>{row.match_id}</span>
     case 'session': return <span style={{ ...mono, fontSize: 9, ...muted }}>{row.session_id}</span>
     case 'video': return <span title={row.video_filename} style={{ display: 'inline-block', maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', verticalAlign: 'bottom' }}>{row.video_filename}</span>
-    case 'method': return row.collection_method === 'all' ? 'All events' : row.collection_method === 'partial' ? 'Not all events' : <span style={muted}>-</span>
+    case 'method': return row.collection_method === 'all' ? 'All events' : row.collection_method === 'partial' ? 'Not all events' : row.collection_method === 'pressure_room' ? 'Pressure room' : <span style={muted}>-</span>
     case 'collector': return <span title={row.collectorName}>{row.collector_hr_code}</span>
     case 'type': return row.isModel ? <span style={{ color: '#64D2FF' }}>Model answer</span> : 'Collector'
     case 'hasModel': return row.hasModel ? 'yes' : 'no'
@@ -171,7 +171,7 @@ export default function SessionsTable({ rows, notes, eventsState, loadedAt, relo
           <Field name="Collector role"><MultiFilter label="Any role" width={170} options={roles} selected={f.roles} onChange={r => set({ roles: r })}/></Field>
           <Field name="Type"><MultiFilter label="Any type" width={130} options={[{ value: 'collector', label: 'Collector session' }, { value: 'model', label: 'Model answer' }]} selected={f.types} onChange={types => set({ types })}/></Field>
           <Field name="Compared"><MultiFilter label="Any status" width={140} options={[{ value: 'compared', label: 'Compared' }, { value: 'not_compared', label: 'Not compared' }, { value: 'stale', label: 'Stale, match changed' }]} selected={f.status} onChange={status => set({ status })}/></Field>
-          <Field name="Collection method"><MultiFilter label="Any method" width={150} options={[{ value: 'partial', label: 'Not all events' }, { value: 'all', label: 'All events' }, { value: 'none', label: '(not recorded)' }]} selected={f.methods} onChange={methods => set({ methods })}/></Field>
+          <Field name="Collection method"><MultiFilter label="Any method" width={150} options={[{ value: 'partial', label: 'Not all events' }, { value: 'all', label: 'All events' }, { value: 'pressure_room', label: 'Pressure room' }, { value: 'none', label: '(not recorded)' }]} selected={f.methods} onChange={methods => set({ methods })}/></Field>
           <Range name="Overall %" min={f.overallMin} max={f.overallMax} onMin={v => set({ overallMin: v })} onMax={v => set({ overallMax: v })}/>
           <Range name="TO %" min={f.toMin} max={f.toMax} onMin={v => set({ toMin: v })} onMax={v => set({ toMax: v })}/>
           <Range name="Pressure %" min={f.pressureMin} max={f.pressureMax} onMin={v => set({ pressureMin: v })} onMax={v => set({ pressureMax: v })}/>

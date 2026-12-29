@@ -156,8 +156,8 @@ console.log('SAVING AN EDITED HALF (one atomic batch)')
   const opened = await open(S); const before = S.tabs.field_events.length
   const r = await trySave(SAVE(opened))
   ok('2. edit one, add one, delete one, save: it succeeds', r.ok, r.e?.message)
-  ok('   field_events now has EXACTLY the new set under the same session_id (event_seq 1, 2, 4), nothing else of this session', J(evIds(S, SID).sort()) === J(['1', '2', '4']), J(evIds(S, SID)))
-  ok('   the changed event carries its new code, the new one its time, and there is no copy of the deleted one', S.tabs.field_events.some(r => r[0] === SID && r[EVENT_COLUMNS.indexOf('event_code')] === 'tackle') && !evIds(S, SID).includes('3'))
+  ok('   field_events now has EXACTLY the new set under the same session_id (event_seq 1, 2, 3: compacted since 7.12.40, the deleted event leaves no gap), nothing else of this session', J(evIds(S, SID).sort()) === J(['1', '2', '3']), J(evIds(S, SID)))
+  ok('   the changed event carries its new code, the new one its time, and there is no copy of the deleted one', S.tabs.field_events.some(r => r[0] === SID && r[EVENT_COLUMNS.indexOf('event_code')] === 'tackle') && evIds(S, SID).length === 3)
   ok('   field_sessions still has exactly ONE row for it (same row, no second copy)', sessRows(S, SID).length === 1 && S.tabs.field_sessions.length === 3)
   const row = sessRows(S, SID)[0], c = n => row[SESSION_COLUMNS.indexOf(n)]
   ok('   the collection END and the active time are updated (old + new, as passed: 90000); the original START is kept', String(c('collection_elapsed_raw_ms')) === '90000' && c('collection_start_wall_iso') === startBefore && c('collection_end_wall_iso') === new Date(1700000090000).toISOString(), J([c('collection_elapsed_raw_ms'), c('collection_start_wall_iso'), c('collection_end_wall_iso')]))
@@ -179,7 +179,7 @@ console.log('SAVING AN EDITED HALF (one atomic batch)')
   const others = S.tabs.field_events.filter((r, i) => i > 0 && r[0] !== SID)
   S.tabs.field_events = [EVENT_COLUMNS.slice(), mine[0], others[0], mine[1], others[1], others[2], mine[2], others[3]]
   const o = await open(S); const r = await trySave(SAVE(o))
-  ok('   events scattered in SEVERAL blocks are all replaced, and the other sessions\' rows are all still there', r.ok && J(evIds(S, SID).sort()) === J(['1', '2', '4']) && evIds(S, 'B').length === 2 && evIds(S, 'C').length === 2, r.e?.message + ' ' + J(evIds(S, SID)))
+  ok('   events scattered in SEVERAL blocks are all replaced, and the other sessions\' rows are all still there', r.ok && J(evIds(S, SID).sort()) === J(['1', '2', '3']) && evIds(S, 'B').length === 2 && evIds(S, 'C').length === 2, r.e?.message + ' ' + J(evIds(S, SID)))
 }
 
 console.log('FAILURES: nothing changes')
@@ -226,7 +226,7 @@ console.log('A TIMEOUT: unsure whether the batch applied')
   const a = await trySave(SAVE(o, { saveToken: 'tok-X' }))
   ok('16. the batch is APPLIED but the answer is lost: MARK says it cannot confirm, and to press Retry', !a.ok && a.e.kind === 'unsure' && /Retry/.test(a.e.message), a.e?.message)
   const afterFirst = J(S.tabs.field_events.filter(r => r[0] === SID)), logRows = S.tabs[EDIT_LOG_TAB].length
-  ok('    the sheet really did change (so a naive retry would have saved twice)', evIds(S, SID).sort().join() === '1,2,4' && logRows === 2)
+  ok('    the sheet really did change (so a naive retry would have saved twice)', evIds(S, SID).sort().join() === '1,2,3' && logRows === 2)
   const b = await trySave(SAVE(o, { saveToken: 'tok-X' }))
   ok('    Retry with the same token is recognised as "already saved": no second write', b.ok && b.r.alreadySaved === true && J(S.tabs.field_events.filter(r => r[0] === SID)) === afterFirst && S.tabs[EDIT_LOG_TAB].length === 2)
   ok('    events are NOT duplicated (still 3 rows), and there is still exactly one log row', evIds(S, SID).length === 3 && S.tabs[EDIT_LOG_TAB].length === 2)

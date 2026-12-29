@@ -48,6 +48,7 @@ export const EVENT_REGISTRY = [
   { numericId: 1110, code: 'fifty_fifty',      label: 'Fifty fifty'       },
   { numericId: 1120, code: 'error',            label: 'Error'             },
   { numericId: 1130, code: 'own_goal_against', label: 'Own goal against'  },
+  { numericId: 1140, code: 'shot_redirect',    label: 'Shot (redirect)'   },   // v7.12.40; 1xxx = Offense in Self-Review's grouping (checked)
   // Defense
   { numericId: 2010, code: 'block',            label: 'Block'             },
   { numericId: 2020, code: 'interception',     label: 'Interception'      },

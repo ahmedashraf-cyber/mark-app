@@ -2,6 +2,10 @@ import { useState, useEffect, useRef, useMemo, useCallback, memo } from 'react'
 import { EXTRAS, GK_EXTRAS, GK_WRONG_EXTRAS } from './TagPanel'
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+// FIELD only: Camera off / Camera on live in the GAME lane, whatever team an older event may carry (they belong to neither team)
+const GAME_LANE_IDS = new Set(['camera_off', 'camera_on'])
+/** A problem the page found while replaying after a delete ("no opener", a sequence that is no longer allowed). Local only; never written. */
+const issueLabel = t => t?._issue ? (t._issue.kind === 'no_opener' ? 'no opener' : 'check') : ''
 const fmt = (s) => {
   if (!isFinite(s) || isNaN(s)) return '0:00'
   const m   = Math.floor(s / 60)
@@ -88,6 +92,9 @@ function DetailPanel({ tag, onEdit, onDelete, onClose, readOnly = false, onRetry
         ))}
         {extras.length === 0 && (
           <span style={{ fontSize: 11, color: 'var(--t-3)', fontStyle: 'italic' }}>No extras</span>
+        )}
+        {tag._issue && (
+          <span data-testid="issue-text" style={{ fontSize: 11, fontWeight: 700, color: '#FF453A' }}>⚠ {tag._issue.message}</span>
         )}
       </div>
 
@@ -264,12 +271,16 @@ const EventSlot = memo(function EventSlot({ tag, fieldMode, isSelected, isPast, 
       <div style={{ fontSize: 9, color: look ? look.color : 'var(--t-3)', fontFamily: 'JetBrains Mono, monospace' }}>
         {fmt(tag.videoTimeSec)}{look ? ' · ' + look.label : ''}
       </div>
+      {fieldMode && tag._issue && (
+        <div data-testid="issue-badge" title={tag._issue.message}
+          style={{ fontSize: 9, fontWeight: 800, color: '#fff', background: '#FF453A', borderRadius: 4, padding: '0 5px', marginTop: -1 }}>⚠ {issueLabel(tag)}</div>
+      )}
     </div>
   )
 })
 
 function TimelineRow({ label, tags, allTags, videoDuration, currentTime, selectedId, onCardClick, onCommentClick, homeTeam,
-                       dotColor = null, muted = false, fieldMode = false, highlightSet = null, scrollTargetId = null, pastCount = null, slotIndex = null }) {
+                       dotColor = null, muted = false, fieldMode = false, highlightSet = null, scrollTargetId = null, pastCount = null, slotIndex = null, lane = null }) {
   const rowRef = useRef(null)
   // One lookup per slot instead of tags.find() per slot: the old shape was
   // O(events²) on every render — 15 ms a tick at 1000 events.
@@ -302,7 +313,7 @@ function TimelineRow({ label, tags, allTags, videoDuration, currentTime, selecte
   const dotGlow = dotColor ? 'rgba(110,110,115,0.5)' : (label === homeTeam ? 'rgba(10,132,255,0.6)' : 'rgba(255,69,58,0.6)')
 
   return (
-    <div data-lane={muted ? 'unassigned' : undefined} style={{
+    <div data-lane={lane || (muted ? 'unassigned' : undefined)} style={{
       display: 'flex', alignItems: 'center',
       borderBottom: '1px solid var(--b-1)',
       minHeight: 76,
@@ -390,8 +401,10 @@ function TaggedEventsList({
   tags, videoDuration, currentTime, matchName,
   onEdit, onDelete, onSeek, readOnly = false,
   highlightIds, highlightNearestId = null, pastCount = null, onRetry = null,
+  onSelectionChange = null,           // FIELD: told which card is selected (so Delete can act on it); Scout never passes it
 }) {
   const [selectedTag, setSelectedTag] = useState(null)
+  useEffect(() => { if (onSelectionChange) onSelectionChange(selectedTag) }, [selectedTag?.id])   // eslint-disable-line react-hooks/exhaustive-deps
   const [commentTag, setCommentTag] = useState(null)
   const [comments, setComments] = useState({}) // tagId -> comment string
   const fieldMode = highlightIds !== undefined
@@ -406,14 +419,17 @@ function TaggedEventsList({
   const tagsWithComments = useMemo(
     () => (tags || []).map(t => ({ ...t, comment: comments[t.id] || t.comment || '' })),
     [tags, comments])
-  const homeTags = useMemo(() => tagsWithComments.filter(t => t.team === 'home'), [tagsWithComments])
-  const awayTags = useMemo(() => tagsWithComments.filter(t => t.team === 'away'), [tagsWithComments])
+  // FIELD: camera events leave Home / Away and go to the Game lane (by event code, so an older camera event that has a team goes there too)
+  const inGame = t => fieldMode && GAME_LANE_IDS.has(t.eventId)
+  const homeTags = useMemo(() => tagsWithComments.filter(t => t.team === 'home' && !inGame(t)), [tagsWithComments, fieldMode])
+  const awayTags = useMemo(() => tagsWithComments.filter(t => t.team === 'away' && !inGame(t)), [tagsWithComments, fieldMode])
+  const gameTags = useMemo(() => fieldMode ? tagsWithComments.filter(inGame) : [], [tagsWithComments, fieldMode])
   // Every event asked for a team since v7.12.21, so a new session never has this row. Old saved
   // sessions can hold events with no team (Camera on/off, Stoppage, …); rather than leave a blank
   // slot, FIELD shows them in a muted "Unassigned" row BELOW Away — only when there are some.
   // Elsewhere (Scout) nothing changes: they keep leaving a blank slot as they always did.
   const unassignedTags = useMemo(
-    () => fieldMode ? tagsWithComments.filter(t => t.team !== 'home' && t.team !== 'away') : [],
+    () => fieldMode ? tagsWithComments.filter(t => t.team !== 'home' && t.team !== 'away' && !GAME_LANE_IDS.has(t.eventId)) : [],
     [tagsWithComments, fieldMode])
   const allTagsSorted = useMemo(
     () => [...tagsWithComments].sort((a, b) => (a.videoTimeSec || 0) - (b.videoTimeSec || 0)),
@@ -488,6 +504,9 @@ function TaggedEventsList({
 
       {/* Away row */}
       <TimelineRow label={awayTeam} tags={awayTags} {...rowProps} />
+
+      {/* Game lane — FIELD only: Camera off / Camera on, which belong to neither team */}
+      {fieldMode && <TimelineRow label="Game" tags={gameTags} lane="game" dotColor="#8E8E93" {...rowProps} />}
 
       {/* Unassigned — old sessions only. Muted, below Away, shown only when it has events. */}
       {fieldMode && unassignedTags.length > 0 && (

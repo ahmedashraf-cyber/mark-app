@@ -120,10 +120,17 @@ export function deriveEventFields(events) {
   const halfStartMs = halfStart ? (Number(halfStart.video_time_ms) || 0) : null
 
   // open events by pair_id, so a close event can measure its duration
+  //
+  // v7.12.40: a Shot's pair can now hold a Shot, any number of Shot (redirect) rows and a closer that is End shot, Block or Goal keeper. So:
+  //   - Block and Goal keeper count as closers when (and only when) they carry a pair_id: they only ever do when they closed a Shot
+  //   - a Shot (redirect) row is a MEMBER of the pair, never its opener (the last non-closer row used to win, which would have been a Z row)
+  // Both rules give exactly the old answer for every row written before this (no Block/Goal keeper row carries a pair_id, and there is no Z row);
+  // checked against every session of the real export: identical output, row for row.
   const openByPair = {}
   const closeIds = new Set(OPEN_STATE_PAIRS.map(p => p.closeId))
+  const isCloser = e => closeIds.has(e.event_code) || ((e.event_code === 'block' || e.event_code === 'goal_keeper') && !!e.pair_id)
   events.forEach(e => {
-    if (e.pair_id && !closeIds.has(e.event_code)) {
+    if (e.pair_id && !isCloser(e) && e.event_code !== 'shot_redirect') {
       const t = Number(e.video_time_ms)
       if (Number.isFinite(t)) openByPair[e.pair_id] = t
     }
@@ -153,7 +160,7 @@ export function deriveEventFields(events) {
 
     // duration_ms belongs to the CLOSE event and is measured from its open
     // partner, so moving either timestamp changes it
-    if (e.pair_id && closeIds.has(e.event_code) && openByPair[e.pair_id] != null) {
+    if (e.pair_id && isCloser(e) && openByPair[e.pair_id] != null) {
       const d = videoMs - openByPair[e.pair_id]
       out.duration_ms = d >= 0 ? String(d) : ''
     } else if (closeIds.has(e.event_code)) {

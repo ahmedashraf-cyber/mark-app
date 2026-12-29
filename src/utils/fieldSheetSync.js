@@ -169,10 +169,21 @@ export function buildEventRows(events) {
   const halfStartMs = buildHalfStartMs(sorted)
   const pairIndex   = buildPairIndex(sorted)
 
+  // event_seq is written COMPACT: 1..n in the order the events were tagged (their stored event_seq, then time). A deleted event therefore leaves
+  // no gap. pair_id is only a link ("{session}_{opener's seq at the time}") and stays as it is. When any event has no event_seq (the oldest
+  // v1/v2 events) nothing is compacted and the old rule applies.
+  const hasSeq = e => e.event_seq !== null && e.event_seq !== undefined && e.event_seq !== '' && Number.isFinite(Number(e.event_seq))
+  const compact = new Map()
+  if (sorted.every(hasSeq)) {
+    [...sorted].sort((a, b) => Number(a.event_seq) - Number(b.event_seq)
+      || (a.video_time_ms ?? Math.round((a.videoTimeSec||0)*1000)) - (b.video_time_ms ?? Math.round((b.videoTimeSec||0)*1000))
+      || String(a.id).localeCompare(String(b.id))).forEach((e, i) => compact.set(e, i + 1))
+  }
+
   return sorted.map((ev, idx) => {
     const videoMs  = ev.video_time_ms ?? Math.round((ev.videoTimeSec||0)*1000)
     const registry = EVENT_BY_CODE[ev.eventId] || {}
-    const seq      = ev.event_seq ?? (idx + 1)
+    const seq      = compact.has(ev) ? compact.get(ev) : (ev.event_seq ?? (idx + 1))
 
     // time_from_half_start_ms
     let timeFromHalf = ''

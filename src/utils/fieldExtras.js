@@ -1254,3 +1254,127 @@ export function groupsForEvent(eventId, chosenCodes = []) {
   // which begins with the discriminator group itself
   return (match || def.variants.variants[0]).groups || []
 }
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+// TAG DEFINITIONS (v7.12.40): what FieldPage and the Tag Editor offer.
+// ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+// FIELD_EVENTS above is NOT changed, by a single character. Drill (ClipTagger, DrillBuilderPage, DrillResultsPage) and every other reader keep
+// reading it and see exactly what they always saw. The Tag-only changes live HERE, as an overlay: the same event objects, with these
+// events replaced or added. A caller opts in by importing TAG_EVENTS / TAG_EVENT_BY_ID (FieldPage, the Tag Editor); nobody is moved by accident.
+//
+//   Shot            body state is Set / Prone / Moving (it was Diving / Standing). The codes are the existing GK_STANCE_* codes, which already
+//                   mean exactly that; the group id stays gk_body_state, so the exported column does not move.
+//   End shot        no Redirect outcome any more (a redirect is its own event now).
+//   Shot (redirect) NEW, key Z. A shot that follows a Shot, by the same team. Its type is automatic (SHOT_TYPE_REDIRECT) and is never asked.
+//   Goal keeper     key G (it was K); no "Save (Success / SE)" type; the "Save attempt" type no longer asks about Miscommunication.
+//   Fifty fifty     asks Outcome first, then the extras.
+//   Camera off / on never ask for a team (they live in the Game lane).
+//
+// Nothing is deleted from OPTIONS: every code that is no longer OFFERED stays there as a legacy code, so a saved row that holds it still
+// has a readable label (see legacyLabel and optionsWithLegacy).
+
+const GK_BODY_STATE_SHOT = grp('gk_body_state', 'GK body state', 'single', false, [
+  opt(O.GK_STANCE_SET,    '1'),
+  opt(O.GK_STANCE_PRONE,  '2'),
+  opt(O.GK_STANCE_MOVING, '3'),
+])
+
+/** The three Shot variants (by body part). withType = the Shot's own "type" question (Outcome); Shot (redirect) does not ask it. */
+function shotVariants(withType) {
+  const tail = withType ? [OUTCOME_SHOT] : []
+  return {
+    discriminatorGroupId: 'body_part',
+    variants: [
+      { when: ['BODY_RIGHT_FOOT', 'BODY_LEFT_FOOT'], groups: [BODY_PART_SHOT, TECH_FOOT, GK_BODY_STATE_SHOT, ...tail] },
+      { when: ['BODY_HEAD'],  groups: [BODY_PART_SHOT, EXTRAS_SHOT_HEAD, TECH_HEAD, GK_BODY_STATE_SHOT, ...tail] },
+      { when: ['BODY_OTHER'], groups: [BODY_PART_SHOT, TECH_OTHER_SHOT, GK_BODY_STATE_SHOT, ...tail] },
+    ],
+  }
+}
+
+/** The shot type a Shot (redirect) always has. Same code the Shot's own "Redirect" answer uses in All events. */
+export const SHOT_REDIRECT_TYPE = { code: 'SHOT_TYPE_REDIRECT', label: 'Redirect' }
+
+const FE = EVENT_BY_ID   // the untouched definitions
+
+const TAG_SHOT = { ...FE.shot, variants: shotVariants(true) }
+const TAG_SHOT_REDIRECT = {
+  id: 'shot_redirect', label: 'Shot (redirect)', hotkey: 'Z', mouseOnly: false, panel: 'Offense',
+  tagOnly: true, drillHidden: true,
+  continuesEventId: 'shot',          // it keeps the open Shot's pair going; it is not a new opener and not a closer
+  autoType: SHOT_REDIRECT_TYPE,
+  variants: shotVariants(false),
+}
+const TAG_END_SHOT = {
+  ...FE.end_shot,
+  groups: [grp('outcome', 'Outcome', 'single', true, [
+    opt(O.END_SHOT_POST,        '1'),
+    opt(O.END_SHOT_WAYWARD,     '2'),
+    opt(O.END_SHOT_OUT_ENDLINE, '3'),
+  ])],
+}
+const TAG_GOAL_KEEPER = (() => {
+  const g = FE.goal_keeper
+  return {
+    ...g, hotkey: 'G',
+    typeGroup: { ...g.typeGroup, options: g.typeGroup.options.filter(o => o.code !== 'GK_TYPE_SAVE_SUCCESS') },
+    variants: {
+      ...g.variants,
+      variants: g.variants.variants.map(v => v.when.includes('GK_TYPE_SAVE_ATTEMPT')
+        ? { ...v, groups: v.groups.filter(x => x.id !== 'miscommunication') }
+        : v),
+    },
+  }
+})()
+const TAG_FIFTY_FIFTY = { ...FE.fifty_fifty, groups: [...FE.fifty_fifty.groups].reverse() }   // Outcome, then the extras
+const TAG_CAMERA_OFF = { ...FE.camera_off, noTeam: true }
+const TAG_CAMERA_ON  = { ...FE.camera_on,  noTeam: true }
+
+const TAG_OVERRIDE = {
+  shot: TAG_SHOT, end_shot: TAG_END_SHOT, goal_keeper: TAG_GOAL_KEEPER, fifty_fifty: TAG_FIFTY_FIFTY,
+  camera_off: TAG_CAMERA_OFF, camera_on: TAG_CAMERA_ON,
+}
+
+/** Every event Tag offers: FIELD_EVENTS with the overrides above, and Shot (redirect) right after Shot. */
+export const TAG_EVENTS = FIELD_EVENTS.flatMap(e => e.id === 'shot' ? [TAG_SHOT, TAG_SHOT_REDIRECT] : [TAG_OVERRIDE[e.id] || e])
+export const TAG_EVENT_BY_ID = Object.fromEntries(TAG_EVENTS.map(e => [e.id, e]))
+
+/**
+ * Open-state pairs as Tag uses them. The Shot is closed by End shot (S), Block (B) or Goal keeper (G), and continued by Shot (redirect) (Z):
+ * one pair for the whole shot sequence. Whether a given press may do that right now is decided by shotSequence.js.
+ */
+export const TAG_OPEN_STATE_PAIRS = OPEN_STATE_PAIRS.map(p => p.openId === 'shot'
+  ? { ...p, alsoClosedBy: ['block', 'goal_keeper'], continuedBy: ['shot_redirect'] }
+  : p)
+
+/** The group chain of a Tag event for the answers chosen so far (the Tag Editor's groupsForEvent, on the Tag definitions). */
+export function tagGroupsForEvent(eventId, chosenCodes = []) {
+  const def = TAG_EVENT_BY_ID[eventId]
+  if (!def) return []
+  if (!def.variants) return def.groups || []
+  const match = def.variants.variants.find(v => (v.when || []).some(c => chosenCodes.includes(c)))
+  return (match || def.variants.variants[0]).groups || []
+}
+
+/** Labels for codes that are no longer OFFERED but exist in saved data. Everything else comes from OPTIONS. */
+const LEGACY_EXTRA_LABELS = { GK_TYPE_SAVE_SUCCESS: 'Save (Success / SE)' }
+export function legacyLabel(code) {
+  const c = String(code || '')
+  return OPTIONS[c]?.label || LEGACY_EXTRA_LABELS[c] || c
+}
+
+/**
+ * Offered options plus, when the saved value is not among them, one read-only "(legacy)" entry so a saved code that is no longer offered
+ * is SHOWN, and a re-save keeps it. `saved` is the code (or pipe-joined codes) currently stored. Pure.
+ */
+export function optionsWithLegacy(opts, saved) {
+  const list = opts || []
+  const have = new Set(list.map(o => o.code))
+  const value = String(saved ?? '').trim()
+  if (!value || have.has(value)) return list
+  const parts = value.split('|').map(s => s.trim()).filter(Boolean)
+  const label = o => (list.find(x => x.code === o)?.label) || legacyLabel(o)
+  // A cell holding several codes (a multi-select group) is shown as ONE read-only entry, "A + B"; "(legacy)" only when a part is no longer offered.
+  const anyLegacy = parts.some(c => !have.has(c))
+  return [...list, { code: value, label: `${parts.map(label).join(' + ')}${anyLegacy ? ' (legacy)' : ''}`, legacy: anyLegacy, readOnly: true }]
+}

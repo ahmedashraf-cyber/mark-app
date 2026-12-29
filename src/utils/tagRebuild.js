@@ -18,7 +18,7 @@
  * What is derived elsewhere and needs nothing here: the possession phase and "my team" are computed from the events on
  * every render (FieldPage's `chain` and `mineTeam`).
  */
-import { EVENT_BY_ID, applyFlip as realApplyFlip } from './fieldExtras'
+import { TAG_EVENT_BY_ID as EVENT_BY_ID, applyFlip as realApplyFlip } from './fieldExtras'
 
 const seqOf = e => { const n = Number(e?.event_seq); return Number.isFinite(n) ? n : 0 }
 const msOf  = e => e?.video_time_ms != null ? Number(e.video_time_ms) : Math.round(Number(e?.videoTimeSec || 0) * 1000)
@@ -37,7 +37,10 @@ export function rebuildFromEvents(events, { eventById = EVENT_BY_ID, applyFlip =
     maxSeq = Math.max(maxSeq, seqOf(e))
     const def = eventById[e.eventId]
     if (def?.openState) open.set(def.id, e)                // the newest opener of a kind replaces an older unclosed one,
-    if (def?.closesEventId) open.delete(def.closesEventId) // exactly as the live commit does with openPairsRef
+    // a closer closes what it names: End shot / Pressure end / End stoppage by definition, and a Block or Goal keeper that closed a Shot
+    // (it carries closesEventId 'shot'). A Shot (redirect) continues the open Shot: it neither opens nor closes anything.
+    const closes = def?.closesEventId || e.closesEventId
+    if (closes) open.delete(closes)                        // exactly as the live commit does with openPairsRef
     // possession: the same two lines commitEvent runs after building each event
     const next = applyFlip(e.eventId, e, possession)
     possession = (e.eventId === 'half_start' && e.team) ? { team: null, certain: false } : next
@@ -45,9 +48,12 @@ export function rebuildFromEvents(events, { eventById = EVENT_BY_ID, applyFlip =
 
   const openPairs = {}, openStates = {}
   for (const [id, e] of open) {
+    const pairId = e.pair_id || `${String(e.sessionId || '').slice(0, 8)}_${seqOf(e)}`
     openPairs[id]  = {
-      pairId: e.pair_id || `${String(e.sessionId || '').slice(0, 8)}_${seqOf(e)}`,
+      pairId,
       openVideoTimeMs: msOf(e), eventSeq: seqOf(e), docId: e.id,
+      // every row of the pair that is not a closer (the Shot and its Shot (redirect) rows), so closing the pair can finish all of them
+      memberIds: ordered.filter(x => x.pair_id === pairId && !x.closesEventId).map(x => x.id).concat(e.pair_id ? [] : [e.id]),
     }
     openStates[id] = { team: e.team || null, videoTimeSec: Number(e.videoTimeSec ?? msOf(e) / 1000) }
   }
