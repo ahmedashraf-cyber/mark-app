@@ -28,6 +28,8 @@ import { findAtTime, pastCountAt, EVENT_HIGHLIGHT_TOLERANCE_S } from '../utils/e
 import PerfOverlay, { perfEnabled } from '../components/PerfOverlay'
 import { videoSrcFor } from '../utils/videoSrc'
 import { createSource } from '../utils/comparisonSource'
+import PanelDivider from '../components/PanelDivider'
+import { TOP_BAR_H, CONTROL_H, panelBounds, clampPanel, effectivePanel, loadSaved, saveSaved, clearSaved } from '../utils/panelLayout'
 import ErrorTimeline from '../components/ErrorTimeline'
 import EventsSidebar from '../components/EventsSidebar'
 import TaggedEventsList from '../components/TaggedEventsList'
@@ -239,6 +241,34 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
   const tagKeyMap   = useMemo(() => keyMapFor(mode), [mode])
   const closePairs  = useMemo(() => closePairsFor(mode), [mode])
   const sidebarMode = useMemo(() => sidebarFor(mode), [mode])
+
+  // ── The bottom panel (control bar + Home / Away / Game lanes) and the divider above it (v7.12.42) ──────────────────────────────────────
+  // The panel's height is the only thing a person changes; the video row takes the rest. The choice is a per-device local setting
+  // (localStorage), never part of the session, Firestore, the Sheet or a CSV. Sizes come from panelLayout.js (pure, unit tested).
+  const rootRef = useRef(null), bannersRef = useRef(null), mainRowRef = useRef(null), videoColRef = useRef(null)
+  const [winH, setWinH] = useState(0)                     // the page's measured height; 0 = not measured (a test without layout): the old lane rendering is kept
+  const [bannersH, setBannersH] = useState(0)
+  const [capInset, setCapInset] = useState({ left: 168, right: 168 })   // where the video column sits between the two sidebars
+  const [savedPanel, setSavedPanel] = useState(() => loadSaved(typeof localStorage !== 'undefined' ? localStorage : null))
+  const [dragPanel, setDragPanel] = useState(null)        // the live height while a drag is in progress
+  const [overlayEl, setOverlayEl] = useState(null)
+  useEffect(() => {
+    const root = rootRef.current; if (!root) return
+    const measure = () => {
+      setWinH(root.clientHeight || 0)
+      setBannersH(bannersRef.current ? bannersRef.current.offsetHeight : 0)
+      const col = videoColRef.current, row = mainRowRef.current
+      if (col && row && col.offsetWidth > 0) setCapInset({ left: col.offsetLeft, right: Math.max(0, row.clientWidth - col.offsetLeft - col.offsetWidth) })
+    }
+    measure()
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null
+    if (ro) [root, bannersRef.current, mainRowRef.current].forEach(el => el && ro.observe(el))
+    window.addEventListener('resize', measure)
+    return () => { if (ro) ro.disconnect(); window.removeEventListener('resize', measure) }
+  }, [methodConfirmed])
+  const layoutKnown = winH > 0
+  const panelBoundsNow = panelBounds(winH, bannersH)
+  const panelH = !layoutKnown ? 0 : dragPanel != null ? clampPanel(dragPanel, panelBoundsNow) : effectivePanel(savedPanel, winH, bannersH)
   // Match ID is chosen on the start screen now, and checked against the model
   // answers before collection can begin.
   const [startMatchId, setStartMatchId] = useState(initialSession?.matchId ? String(initialSession.matchId) : '')
@@ -2294,10 +2324,10 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
   }
 
   return (
-    <div style={{height:'100vh',display:'flex',flexDirection:'column',background:'var(--bg)',userSelect:'none',overflow:'hidden'}}>
+    <div ref={rootRef} style={{height:'100vh',display:'flex',flexDirection:'column',background:'var(--bg)',userSelect:'none',overflow:'hidden'}}>
 
       {/* ── Top bar ── */}
-      <div style={{flexShrink:0,height:48,background:'var(--bg-2)',borderBottom:'1px solid var(--b-1)',
+      <div style={{flexShrink:0,height:TOP_BAR_H,background:'var(--bg-2)',borderBottom:'1px solid var(--b-1)',
         display:'flex',alignItems:'center',padding:'0 16px',gap:12}}>
         <button onClick={onBack} style={{background:'none',border:'none',color:'var(--t-3)',cursor:'pointer',fontSize:11,padding:'4px 8px',borderRadius:6}}>← Back</button>
         <div style={{width:1,height:20,background:'var(--b-1)'}}/>
@@ -2387,6 +2417,8 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
         </>)}
       </div>
 
+      {/* The banners are measured, so the panel's largest height always leaves the video its minimum */}
+      <div ref={bannersRef} style={{flexShrink:0}}>
       {/* ── Saved half: what this screen is, and a warning if the video differs ── */}
       {reopen && (
         <div data-testid={readOnly ? 'view-banner' : 'edit-banner'} style={{ flexShrink:0, padding:'8px 16px', fontSize:12, lineHeight:1.5,
@@ -2418,14 +2450,15 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
 
       {/* A key refused while a Shot is open: the message lists exactly what is allowed next */}
       {seqBlock && <div data-testid="sequence-block" role="alert" style={{flexShrink:0,background:'rgba(255,69,58,0.12)',borderBottom:'1px solid rgba(255,69,58,0.35)',color:'#FF453A',fontSize:12,fontWeight:700,padding:'7px 16px',lineHeight:1.45}}>⚠ {seqBlock}</div>}
+      </div>
 
       {/* ── Main ── */}
-      <div style={{flex:1,display:'flex',overflow:'hidden',position:'relative'}}>
+      <div ref={mainRowRef} style={{flex:1,minHeight:0,display:'flex',overflow:'hidden',position:'relative'}}>
         <EventsSidebar side="left"  readOnly={readOnly} activeKey={activeKey} onMouseEvent={onMouseEvent} tagMode={sidebarMode}
           insertAfter={mode === MODE_PRESSURE_ROOM ? undefined : endStoppageSlot}/>
 
         {/* Video */}
-        <div style={{flex:1,position:'relative',background:'#000',display:'flex',alignItems:'center',justifyContent:'center'}}>
+        <div ref={videoColRef} style={{flex:1,minWidth:0,position:'relative',background:'#000',display:'flex',alignItems:'center',justifyContent:'center'}}>
           <video ref={videoRef}
             style={{width:'100%',height:'100%',objectFit:'contain',display:videoLoaded?'block':'none'}}
             onTimeUpdate={()=>syncDisplay(false)}
@@ -2505,9 +2538,12 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
           )}
         />
 
-        {/* ── Capture panel ── */}
+        {/* Where the selected-card and comment boxes appear: just ABOVE the panel, never over a lane (a zero-height anchor at the video row's bottom edge) */}
+        <div ref={setOverlayEl} data-testid="overlay-root" style={{position:'absolute',left:capInset.left,right:capInset.right,bottom:0,height:0,zIndex:30,pointerEvents:'none'}}/>
+
+        {/* ── Capture panel ── (follows the video column's real edges; never taller than the video row, it scrolls inside) */}
         {captureStep!=='idle'&&pendingEvent&&(
-          <div style={{position:'absolute',bottom:0,left:168,right:168,background:'var(--bg-2)',
+          <div data-testid="capture-panel" style={{position:'absolute',bottom:0,left:capInset.left,right:capInset.right,maxHeight:'100%',overflowY:'auto',boxSizing:'border-box',background:'var(--bg-2)',
             borderTop:'2px solid #30D158',padding:'14px 20px 16px',zIndex:100,
             boxShadow:'0 -8px 32px rgba(0,0,0,0.5)'}}>
 
@@ -2642,18 +2678,33 @@ export default function FieldPage({ session: initialSession, onDone, onBack, onO
         )}
       </div>
 
-      {/* ── Scrub bar ── */}
-      <div style={{flexShrink:0,background:'var(--bg-2)',borderTop:'1px solid var(--b-1)',padding:'4px 16px 8px'}}>
-        <ErrorTimeline errors={events} videoDuration={duration} videoRef={videoRef}
-          currentTime={currentTime} playing={playing} muted={muted}
-          onSeek={seekTo} onSyncSeek={seekTo} onTogglePlay={togglePlay} onToggleMute={toggleMute}
-          onDragStart={onScrubStart} onDragEnd={onScrubEnd}/>
-      </div>
+      {/* ── Divider: drag it to trade video size for timeline size; double-click resets ── */}
+      <PanelDivider height={panelH} bounds={panelBoundsNow}
+        onChange={h => setDragPanel(h)}
+        onCommit={h => { setSavedPanel(h); saveSaved(localStorage, h); setDragPanel(null) }}
+        onCancel={() => setDragPanel(null)}
+        onReset={() => { clearSaved(localStorage); setSavedPanel(null); setDragPanel(null) }}/>
 
-      {/* ── Events list ── */}
-      <TaggedEventsList tags={events} videoDuration={duration}
-        matchName="Home vs Away" onEdit={onEditStable} onDelete={onDeleteStable} onSeek={onSeekStable} onRetry={readOnly ? null : onRetryStable} readOnly={readOnly}
-        highlightIds={highlightIds} highlightNearestId={highlightNearest} pastCount={pastCount} onSelectionChange={onSelectStable}/>
+      {/* ── Bottom panel: control bar + the three lanes, one box whose height is the divider's ── */}
+      <div data-testid="bottom-panel" style={{flexShrink:0,position:'relative',...(layoutKnown ? {height:panelH,display:'flex',flexDirection:'column'} : {})}}>
+        {/* ── Scrub bar ── */}
+        <div style={layoutKnown
+          ? {flexShrink:0,height:CONTROL_H,boxSizing:'border-box',background:'var(--bg-2)',borderTop:'1px solid var(--b-1)',padding:'0 16px',display:'flex',alignItems:'center'}
+          : {flexShrink:0,background:'var(--bg-2)',borderTop:'1px solid var(--b-1)',padding:'4px 16px 8px'}}>
+          <div style={{flex:1,minWidth:0}}>
+            <ErrorTimeline errors={events} videoDuration={duration} videoRef={videoRef}
+              currentTime={currentTime} playing={playing} muted={muted}
+              onSeek={seekTo} onSyncSeek={seekTo} onTogglePlay={togglePlay} onToggleMute={toggleMute}
+              onDragStart={onScrubStart} onDragEnd={onScrubEnd} compact={layoutKnown}/>
+          </div>
+        </div>
+
+        {/* ── Events list ── */}
+        <TaggedEventsList tags={events} videoDuration={duration}
+          matchName="Home vs Away" onEdit={onEditStable} onDelete={onDeleteStable} onSeek={onSeekStable} onRetry={readOnly ? null : onRetryStable} readOnly={readOnly}
+          highlightIds={highlightIds} highlightNearestId={highlightNearest} pastCount={pastCount} onSelectionChange={onSelectStable}
+          laneAreaHeight={layoutKnown ? panelH - CONTROL_H : null} overlayRoot={layoutKnown ? overlayEl : null}/>
+      </div>
 
       {perfEnabled() && <PerfOverlay videoRef={videoRef} renderCountRef={renderCountRef} eventCount={events.length}/>}
 

@@ -1,4 +1,6 @@
 import { useState, useEffect, useRef, useMemo, useCallback, memo } from 'react'
+import { createPortal } from 'react-dom'
+import { SLOT, laneHeight, laneView } from '../utils/panelLayout'
 import { EXTRAS, GK_EXTRAS, GK_WRONG_EXTRAS } from './TagPanel'
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -47,7 +49,7 @@ function tagName(tag) {
   return tag?.eventLabel || tag?.triggeredEventLabel || tag?.errorType || ''
 }
 
-function DetailPanel({ tag, onEdit, onDelete, onClose, readOnly = false, onRetry = null }) {
+function DetailPanel({ tag, onEdit, onDelete, onClose, readOnly = false, onRetry = null, overlay = false }) {
   const extras = tag.extras || []
 
   useEffect(() => {
@@ -57,10 +59,10 @@ function DetailPanel({ tag, onEdit, onDelete, onClose, readOnly = false, onRetry
   }, [onClose])
 
   return (
-    <div style={{
-      position: 'absolute', top: 0, left: 0, right: 0, zIndex: 200,
+    <div data-testid={overlay ? 'detail-overlay' : undefined} style={{
+      position: 'absolute', ...(overlay ? { bottom: 0 } : { top: 0 }), left: 0, right: 0, zIndex: 200,
       background: 'rgba(10,10,18,0.97)', backdropFilter: 'blur(8px)',
-      borderBottom: '1px solid var(--b-1)',
+      ...(overlay ? { borderTop: '1px solid var(--b-1)', pointerEvents: 'auto' } : { borderBottom: '1px solid var(--b-1)' }),
       padding: '10px 16px',
       display: 'flex', alignItems: 'center', gap: 12,
       animation: 'slideDown .15s ease',
@@ -132,7 +134,7 @@ function DetailPanel({ tag, onEdit, onDelete, onClose, readOnly = false, onRetry
 }
 
 // ── Comment Box ──────────────────────────────────────────────────────────────
-function CommentBox({ tag, onSave, onClose }) {
+function CommentBox({ tag, onSave, onClose, overlay = false }) {
   const [text, setText] = useState(tag.comment || '')
   const inputRef = useRef(null)
 
@@ -144,10 +146,10 @@ function CommentBox({ tag, onSave, onClose }) {
   }, [onClose])
 
   return (
-    <div style={{
-      position: 'absolute', top: 0, left: 0, right: 0, zIndex: 200,
+    <div data-testid={overlay ? 'comment-overlay' : undefined} style={{
+      position: 'absolute', ...(overlay ? { bottom: 0 } : { top: 0 }), left: 0, right: 0, zIndex: 200,
       background: 'rgba(10,10,18,0.97)', backdropFilter: 'blur(8px)',
-      borderBottom: '1px solid var(--b-1)',
+      ...(overlay ? { borderTop: '1px solid var(--b-1)', pointerEvents: 'auto' } : { borderBottom: '1px solid var(--b-1)' }),
       padding: '10px 16px',
       display: 'flex', alignItems: 'center', gap: 10,
       animation: 'slideDown .15s ease',
@@ -211,9 +213,37 @@ const STATUS_LOOK = {
  * One card in the bar. Memoised so a highlight or "past" change re-renders only the
  * handful of cards whose own props changed, not all N of them.
  */
-const EventSlot = memo(function EventSlot({ tag, fieldMode, isSelected, isPast, isHot, onCardClick, onCommentClick }) {
+const EventSlot = memo(function EventSlot({ tag, fieldMode, isSelected, isPast, isHot, onCardClick, onCommentClick, view = 'full', slotH = 0 }) {
   const extras = tag.extras || []
   const look = tag._status ? STATUS_LOOK[tag._status] : null
+  if (view === 'bar' || view === 'marker') {
+    // FIELD, a short lane: the same event, the same clicks and highlight, drawn smaller. Hover / title always carries the full name and time.
+    const title = tagName(tag) + ' · ' + fmt(tag.videoTimeSec) + (tag.comment ? ' — ' + tag.comment : '') + (tag._issue ? ' — ⚠ ' + tag._issue.message : '')
+    const border = isSelected ? '1.5px solid var(--p2)' : isHot ? '1.5px solid #FFD60A' : look ? look.border : tag.comment ? '1.5px solid #30D158' : '1.5px solid var(--b-2)'
+    const common = {
+      'data-event-id': fieldMode ? tag.id : undefined, 'data-highlight': isHot ? '1' : undefined, 'data-status': tag._status || undefined, 'data-view': view,
+      onClick: () => onCardClick(tag), onContextMenu: (e) => { e.preventDefault(); onCommentClick(tag) }, title,
+    }
+    const opacity = look ? look.opacity : (isPast ? 1 : 0.4)
+    if (view === 'marker') {
+      return <div {...common} data-issue={tag._issue ? '1' : undefined} style={{
+        flexShrink: 0, width: SLOT.marker.w, height: Math.max(8, slotH - 8), borderRadius: 3, cursor: 'pointer', opacity, boxSizing: 'border-box',
+        border, background: isSelected ? 'var(--p2)' : isHot ? '#FFD60A' : tag._issue ? '#FF453A' : (look && look.bg) || 'var(--t-3)',
+        boxShadow: isHot ? '0 0 6px rgba(255,214,10,0.7)' : isSelected ? '0 0 6px rgba(232,89,12,0.6)' : 'none', transition: 'opacity .2s',
+      }}/>
+    }
+    return <div {...common} style={{
+      flexShrink: 0, width: SLOT.bar.w, height: Math.max(14, slotH - 8), boxSizing: 'border-box', cursor: 'pointer', opacity,
+      display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 3, padding: '0 6px', borderRadius: 5, border,
+      background: isSelected ? 'var(--p2)' : isHot ? 'rgba(255,214,10,0.14)' : (look && look.bg) || 'var(--bg-2)',
+      color: isSelected ? '#fff' : 'var(--t-1)', fontSize: 10, fontWeight: isSelected || isHot ? 700 : 500, fontFamily: 'DM Sans, sans-serif',
+      whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', transition: 'opacity .2s',
+      boxShadow: isSelected ? '0 0 8px rgba(232,89,12,0.5)' : isHot ? '0 0 8px rgba(255,214,10,0.55)' : 'none',
+    }}>
+      {fieldMode && tag._issue && <span data-testid="issue-badge" title={tag._issue.message} style={{ color: '#FF453A', fontWeight: 800, flexShrink: 0 }}>⚠</span>}
+      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{tagName(tag)}</span>
+    </div>
+  }
   return (
     <div
       data-event-id={fieldMode ? tag.id : undefined}
@@ -280,7 +310,9 @@ const EventSlot = memo(function EventSlot({ tag, fieldMode, isSelected, isPast, 
 })
 
 function TimelineRow({ label, tags, allTags, videoDuration, currentTime, selectedId, onCardClick, onCommentClick, homeTeam,
-                       dotColor = null, muted = false, fieldMode = false, highlightSet = null, scrollTargetId = null, pastCount = null, slotIndex = null, lane = null }) {
+                       dotColor = null, muted = false, fieldMode = false, highlightSet = null, scrollTargetId = null, pastCount = null, slotIndex = null, lane = null, rowH = null, view = 'full' }) {
+  const compactRow = rowH != null
+  const SW = compactRow ? SLOT[view].w : CARD_W, SG = compactRow ? SLOT[view].gap : GAP     // slot width and gap of this row's strip
   const rowRef = useRef(null)
   // One lookup per slot instead of tags.find() per slot: the old shape was
   // O(events²) on every render — 15 ms a tick at 1000 events.
@@ -304,10 +336,10 @@ function TimelineRow({ label, tags, allTags, videoDuration, currentTime, selecte
     const idx = slotIndex.get(scrollTargetId)
     if (idx == null) return
     const el = rowRef.current
-    const left = 12 + idx * (CARD_W + GAP)           // the slot strip has 12px padding
-    if (left >= el.scrollLeft && left + CARD_W <= el.scrollLeft + el.clientWidth) return
-    el.scrollTo({ left: Math.max(0, left - el.clientWidth / 2 + CARD_W / 2), behavior: 'smooth' })
-  }, [scrollTargetId, fieldMode, slotIndex])
+    const left = 12 + idx * (SW + SG)           // the slot strip has 12px padding
+    if (left >= el.scrollLeft && left + SW <= el.scrollLeft + el.clientWidth) return
+    el.scrollTo({ left: Math.max(0, left - el.clientWidth / 2 + SW / 2), behavior: 'smooth' })
+  }, [scrollTargetId, fieldMode, slotIndex, SW, SG])
 
   const dot = dotColor || (label === homeTeam ? '#0A84FF' : '#FF453A')
   const dotGlow = dotColor ? 'rgba(110,110,115,0.5)' : (label === homeTeam ? 'rgba(10,132,255,0.6)' : 'rgba(255,69,58,0.6)')
@@ -316,20 +348,22 @@ function TimelineRow({ label, tags, allTags, videoDuration, currentTime, selecte
     <div data-lane={lane || (muted ? 'unassigned' : undefined)} style={{
       display: 'flex', alignItems: 'center',
       borderBottom: '1px solid var(--b-1)',
-      minHeight: 76,
+      minHeight: compactRow ? 0 : 76,
+      ...(compactRow ? { height: rowH, boxSizing: 'border-box' } : {}),
       ...(muted ? { opacity: 0.62 } : {}),     // only the Unassigned row is dimmed; every other row's markup is unchanged
     }}>
       {/* Team badge */}
       <div style={{
-        width: 120, flexShrink: 0,
-        padding: '0 12px',
+        width: compactRow ? (view === 'marker' ? 76 : 84) : 120, flexShrink: 0,
+        padding: compactRow ? '0 6px' : '0 12px',
         display: 'flex', alignItems: 'center',
         borderRight: '1px solid var(--b-1)',
       }}>
         <div style={{
-          display: 'flex', alignItems: 'center', gap: 7,
-          padding: '4px 10px',
-          borderRadius: 8,
+          display: 'flex', alignItems: 'center', gap: compactRow ? 4 : 7,
+          padding: compactRow ? '0 6px' : '4px 10px',
+          ...(compactRow ? { height: Math.max(12, rowH - 6), boxSizing: 'border-box' } : {}),
+          borderRadius: compactRow ? 6 : 8,
           background: 'var(--bg-3)',
           border: '1px solid var(--b-2)',
           width: '100%',
@@ -341,7 +375,7 @@ function TimelineRow({ label, tags, allTags, videoDuration, currentTime, selecte
             boxShadow: `0 0 5px ${dotGlow}`,
           }}/>
           <span style={{
-            fontSize: 11, fontWeight: 800, color: 'var(--t-1)',
+            fontSize: compactRow ? (view === 'marker' ? 9 : 10) : 11, fontWeight: 800, color: 'var(--t-1)',
             fontFamily: 'Inter, sans-serif',
             letterSpacing: 0.1,
             whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
@@ -357,7 +391,7 @@ function TimelineRow({ label, tags, allTags, videoDuration, currentTime, selecte
         style={{
           flex: 1,
           overflowX: 'auto', overflowY: 'visible',
-          height: 76,
+          height: compactRow ? rowH : 76,
           scrollbarWidth: 'none',
           display: 'flex', alignItems: 'center',
         }}
@@ -365,14 +399,14 @@ function TimelineRow({ label, tags, allTags, videoDuration, currentTime, selecte
         {/* Shared timeline slots — one slot per event in allTags, empty if not this team */}
         <div style={{
           display: 'flex', alignItems: 'center',
-          gap: GAP, padding: '0 12px',
+          gap: SG, padding: '0 12px',
           minWidth: 'max-content', height: '100%',
         }}>
           {allTags.map((slot, slotI) => {
             const tag = tagById.get(slot.id)
             if (!tag) {
               return (
-                <div key={slot.id} style={{ width: CARD_W, flexShrink: 0 }} />
+                <div key={slot.id} style={{ width: SW, flexShrink: 0 }} />
               )
             }
             return (
@@ -380,7 +414,7 @@ function TimelineRow({ label, tags, allTags, videoDuration, currentTime, selecte
                 isSelected={slot.id === selectedId}
                 isPast={pastCount != null ? slotI < pastCount : slot.videoTimeSec <= currentTime}
                 isHot={!!(highlightSet && highlightSet.has(tag.id))}
-                onCardClick={onCardClick} onCommentClick={onCommentClick} />
+                onCardClick={onCardClick} onCommentClick={onCommentClick} view={compactRow ? view : 'full'} slotH={compactRow ? rowH : 0} />
             )
           })}
         </div>
@@ -402,6 +436,8 @@ function TaggedEventsList({
   onEdit, onDelete, onSeek, readOnly = false,
   highlightIds, highlightNearestId = null, pastCount = null, onRetry = null,
   onSelectionChange = null,           // FIELD: told which card is selected (so Delete can act on it); Scout never passes it
+  laneAreaHeight = null,              // FIELD: the px the lanes may use; they share it equally. null (Scout) = 76 px rows as always
+  overlayRoot = null,                 // FIELD: a DOM node ABOVE the panel for the selected-card / comment boxes. null (Scout) = over the first lane as always
 }) {
   const [selectedTag, setSelectedTag] = useState(null)
   useEffect(() => { if (onSelectionChange) onSelectionChange(selectedTag) }, [selectedTag?.id])   // eslint-disable-line react-hooks/exhaustive-deps
@@ -464,7 +500,15 @@ function TaggedEventsList({
     onDelete(tag)
   }
 
+  // FIELD, panel mode: the lanes share `laneAreaHeight` equally and draw events as full cards, one-line bars or thin markers by lane height.
+  const rowCount = 2 + (fieldMode ? 1 : 0) + (fieldMode && unassignedTags.length > 0 ? 1 : 0)
+  const rowH = (laneAreaHeight != null && fieldMode) ? laneHeight(laneAreaHeight, rowCount) : null
+  const view = rowH != null ? laneView(rowH) : 'full'
+  // the selected-card and comment boxes go ABOVE the panel when a place is given (otherwise they cover the first lane, as in Scout)
+  const put = node => (overlayRoot ? createPortal(node, overlayRoot) : node)
+
   const rowProps = {
+    rowH, view,
     allTags: allTagsSorted, videoDuration, currentTime, selectedId: selectedTag?.id,
     onCardClick: stableCardClick,
     onCommentClick: stableCommentClick,
@@ -472,23 +516,25 @@ function TaggedEventsList({
   }
 
   return (
-    <div style={{
+    <div data-testid={rowH != null ? 'lanes' : undefined} style={{
       background: 'var(--bg)',
       borderTop: '1px solid var(--b-1)',
       position: 'relative',
       overflow: 'hidden',
+      ...(rowH != null ? { height: laneAreaHeight, boxSizing: 'border-box' } : {}),
     }}>
       {/* Comment box — slides down on right-click */}
-      {commentTag && (
+      {commentTag && put(
         <CommentBox
           tag={commentTag}
           onSave={handleSaveComment}
           onClose={() => setCommentTag(null)}
+          overlay={!!overlayRoot}
         />
       )}
 
       {/* Detail panel — slides down when card selected */}
-      {selectedTag && !commentTag && (
+      {selectedTag && !commentTag && put(
         <DetailPanel
           tag={selectedTag}
           onEdit={handleEdit}
@@ -496,6 +542,7 @@ function TaggedEventsList({
           onClose={() => setSelectedTag(null)}
           readOnly={readOnly}
           onRetry={onRetry}
+          overlay={!!overlayRoot}
         />
       )}
 

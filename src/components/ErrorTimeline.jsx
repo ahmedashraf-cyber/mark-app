@@ -42,7 +42,7 @@ function markerName(err) {
 export default function ErrorTimeline({
   errors, videoDuration, videoRef, currentTime, playing, muted,
   onSeek, onSyncSeek, onTogglePlay, onToggleMute, onDragStart,
-  onDragEnd }) {   // onDragEnd: optional, FIELD only — fires on release AND on cancel
+  onDragEnd, compact = false }) {   // onDragEnd: optional, FIELD only — fires on release AND on cancel. compact (FIELD): a 35 px control bar; default false = unchanged
   const trackRef = useRef(null)
 
   const [dragPct,   setDragPct]   = useState(null)
@@ -165,7 +165,7 @@ export default function ErrorTimeline({
   const trackH    = isDragging || hovering ? 5 : 3
 
   const btnStyle = {
-    flexShrink: 0, width: 28, height: 28,
+    flexShrink: 0, width: compact ? 24 : 28, height: compact ? 24 : 28,
     borderRadius: 8, border: '1px solid var(--b-2)',
     background: 'var(--bg-3)', color: 'var(--t-1)',
     cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center',
@@ -173,7 +173,7 @@ export default function ErrorTimeline({
   }
 
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '6px 0' }}>
+    <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: compact ? '0' : '6px 0' }}>
 
       {/* Play / Pause */}
       <button onClick={onTogglePlay} style={btnStyle}
@@ -208,7 +208,7 @@ export default function ErrorTimeline({
       <div
         ref={trackRef}
         style={{
-          flex: 1, position: 'relative', height: 28,
+          flex: 1, position: 'relative', height: compact ? 24 : 28,
           display: 'flex', alignItems: 'center',
           cursor: !duration ? 'default' : isDragging ? 'grabbing' : 'pointer',
           userSelect: 'none', touchAction: 'none',
