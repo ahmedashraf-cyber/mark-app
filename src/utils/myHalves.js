@@ -9,6 +9,7 @@
  *     the attribute VALUES are in field_events, one column per group, so they are looked up by exact time)
  *   - the filters, the cards, the collection details
  */
+import { modeLabel } from '../config/collectionModes'
 import { identityOf, matchOwner, sameOwner } from './ownerMatch'
 import { attrSummary } from './eventAttrs'
 import { toSheetHalf, msToReadable } from './fieldSheetSync'
@@ -152,7 +153,7 @@ export function runCards(run) {
 /** "Collection details" for one half. */
 export function collectionDetails(row) {
   return [
-    ['Method', row.collection_method === 'all' ? 'All events' : row.collection_method === 'partial' ? 'Not all events' : row.collection_method === 'pressure_room' ? 'Pressure room' : '—'],
+    ['Method', modeLabel(row.collection_method) || '—'],
     ['Part', ({ 1: '1st half', 2: '2nd half', 3: 'Extra time 1', 4: 'Extra time 2', 5: 'Penalties' })[Number(row.part)] || row.part || '—'],
     ['Collection started', row.collection_start_wall_iso ? row.collection_start_wall_iso.replace('T', ' ').slice(0, 19) : '—'],
     ['Collection ended', row.collection_end_wall_iso ? row.collection_end_wall_iso.replace('T', ' ').slice(0, 19) : '—'],

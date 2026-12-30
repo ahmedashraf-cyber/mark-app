@@ -1,6 +1,7 @@
 /**
  * savedHalf.js: the pure parts of reopening a saved half in Tag (no sheet, no Firestore, no screen).
  */
+import { modeLabel } from '../config/collectionModes'
 import { toSheetHalf } from './fieldSheetSync'
 
 const norm = v => String(v ?? '').trim()
@@ -61,7 +62,7 @@ export function describeHalfLine({ half, firestoreCount = null, sheetCount = nul
   const events = n == null ? 'events: ?' : (sheetCount != null && firestoreCount != null && sheetCount !== firestoreCount) ? `${firestoreCount} events (the sheet has ${sheetCount})` : `${n} events`
   const when = norm(half.endIso || half.exportDate).slice(0, 16).replace('T', ' ')
   const state = compared === true ? 'compared' : compared === false ? 'not compared' : 'compared? could not check'
-  return [when || 'saved (date unknown)', events, half.method === 'partial' ? 'not all events' : half.method === 'all' ? 'all events' : (half.method || 'method ?'), norm(half.videoName) || 'video ?', state].join(' · ')
+  return [when || 'saved (date unknown)', events, (modeLabel(half.method) || '').toLowerCase() || (half.method || 'method ?'), norm(half.videoName) || 'video ?', state].join(' · ')
 }
 
 /**

@@ -17,7 +17,7 @@ ok('a different length (beyond 1 s): warns with both lengths', (m => m.differs &
 ok('no video loaded yet: no warning', videoMismatch({ savedName: 'a.mp4', savedDurationMs: 1, loadedPath: '', loadedDurationMs: null }).differs === false)
 ok('unknown saved values never warn', videoMismatch({ savedName: '', savedDurationMs: null, loadedPath: 'a.mp4', loadedDurationMs: 99 }).differs === false)
 console.log('the list line')
-ok('shows saved date, event count, method, video file, compared or not', /2026-10-01 10:45 · 120 events · all events · Match.mp4 · not compared/.test(describeHalfLine({ half, firestoreCount: 120, compared: false })))
+ok('shows saved date, event count, method, video file, compared or not', /2026-10-01 10:45 · 120 events · full half · Match.mp4 · not compared/.test(describeHalfLine({ half, firestoreCount: 120, compared: false })))
 ok('says so when the sheet and MARK\'s copy disagree', /120 events \(the sheet has 118\)/.test(describeHalfLine({ half, firestoreCount: 120, sheetCount: 118, compared: false })))
 ok('says so when "compared" could not be checked', /could not check/.test(describeHalfLine({ half, compared: null })))
 console.log('the save token')
